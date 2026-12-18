@@ -1184,6 +1184,10 @@ impl SpaceMap for LatticeMap {
     }
 
     fn as_sync(&self) -> Option<&(dyn SpaceMap + Sync)> {
+        // `SC_DEFORM_SERIAL`: certify faces one after another (readable diagnostics).
+        if std::env::var_os("SC_DEFORM_SERIAL").is_some() {
+            return None;
+        }
         Some(self)
     }
 

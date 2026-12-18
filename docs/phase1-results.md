@@ -329,3 +329,25 @@ files on the view) under Body, "Export STEP" / "Export STL" under Result (enable
   STL 191,502 triangles.
 - Not covered: assembly placements (each solid in its own coordinates), units other than what the reader
   converts to mm, sheet bodies.
+
+## Imported Fusion 360 part: import repair and span-wise refinement (2026-12-18)
+
+**Import.** VoronoiTest (Fusion 360 STEP) imported as "not a valid outward solid", even though it showed correctly. An edge started at 3.9999999999976, beside a circle's quarter-arc joint at 4. When the kernel cut that edge's trim curves, it repeated the joint knot 5 times on a quadratic, and its validity check failed with "Bad Knot Count". The testbed import now:
+- snaps an edge end that lies within 1e-9 of a knot of its curve onto that knot (and its trim curves with it);
+- clamps every spline to its own range, and each trim curve to its edge's interval, with over-repeated end knots reduced.
+
+Every repair is exact. VoronoiTest now imports valid and outward, volume 7972.67. The SolidCraft sample files are unchanged at 29/32.
+
+**Bend refused.** Bending it (Bend about Y, 63° or 99°) was refused with "surface deformation fit exceeded sample budget". One ruled face has 9 spans across u, and its fit error sits in one span near an end. `refit_surface_spans` doubled every span in both directions until the shared 257-sample budget ran out: u stopped at 24 per span, and v was then doubled to 256 for nothing.
+
+The kernel prototype now:
+- collects the failing cells;
+- checks each one midway between samples, along both directions;
+- doubles only the failing spans, and only in the direction whose spacing misses (up to 256 per span, 1024 per direction, and the grid kept within 257 × 257 cells);
+- factors the collocation matrix once per direction instead of once per row.
+
+On that face, one span went to 192 samples and the others stayed at 3–6. The bend certifies: valid, outward, edge tolerance 4.7e-3, 4.7 s.
+
+**Ladder (`ladder-run9.md`): 36 of 36 pass.** No case is slower than in run 8. The sphere twist at 1e-3 takes 21.7 s (25.1 s before).
+
+`SC_DEFORM_SERIAL=1` certifies the faces one after another, so the diagnostic trace stays readable.
