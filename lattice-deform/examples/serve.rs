@@ -414,7 +414,25 @@ fn api_deform(req: &Value) -> Result<Value, String> {
                 .filter_map(|&ed| topo_edge::tolerance(&out, ed).ok())
                 .fold(0.0, f64::max));
             stage("edge tol", &mut stages);
-            info["valid"] = json!(matches!(check_brep(&mut k, &mut out, CheckLevel::Level0), Ok(c) if c.assert_valid == Some(true)));
+            info["valid"] = json!(match check_brep(&mut k, &mut out, CheckLevel::Level0) {
+                Ok(c) => {
+                    let mut tally = std::collections::BTreeMap::<String, usize>::new();
+                    for r in c.failures() {
+                        if std::env::var_os("SC_IMPORT_DIAG").is_some() {
+                            eprintln!("deform assert report: {r:?}");
+                        }
+                        let what = format!("{}: {}{}", r.owner_type_string.unwrap_or("body"), r.name, r.message.as_deref().map(|m| format!(" ({m})")).unwrap_or_default());
+                        *tally.entry(what).or_default() += 1;
+                    }
+                    let problems: Vec<String> = tally.into_iter().map(|(w, n)| if n > 1 { format!("{w} ×{n}") } else { w }).collect();
+                    if !problems.is_empty() {
+                        eprintln!("deform {name}: result fails {problems:?}");
+                    }
+                    info["problems"] = json!(problems);
+                    c.assert_valid == Some(true)
+                }
+                Err(_) => false,
+            });
             stage("check", &mut stages);
             info["outward"] = json!(matches!(valid_and_outward_failure(&mut k, &mut out), Ok(None)));
             stage("outward", &mut stages);
@@ -868,13 +886,32 @@ fn api_import(req: &Value) -> Result<Value, String> {
         let label = if many { format!("⇪ {stem} #{}", n + 1) } else { format!("⇪ {stem}") };
         let mut record = s.brep.clone();
         let clamped = clamp_record(&mut record);
-        let body = match Body::from_record(&record, std::env::var_os("SC_IMPORT_TRUSTED").is_some()) {
-            Ok((b, _)) => b,
+        let (mut body, order) = match Body::from_record(&record, std::env::var_os("SC_IMPORT_TRUSTED").is_some()) {
+            Ok(bo) => bo,
             Err(x) => {
                 failures.push(format!("{label}: {}", e(x)));
                 continue;
             }
         };
+        // Tight curvature warnings on curves ("Bad CurveCusp", SmBSplineCurve tests 13/14): the
+        // kernel heal SolidCraft's STEP import runs (curves trimmed, split or rebuilt within edge
+        // tolerance; kept only when the check strictly improves). Nothing when the check passes.
+        let mut healed_note = None;
+        match solidcore_ops::heal::heal_curve_cusps(&body, &order) {
+            Ok((Some(h), r)) => {
+                healed_note = Some(format!(
+                    "note: curvature cusps healed ({} trim(s) rebuilt, {} edge(s) trimmed, {} split, {} refit; largest gap {:.1e} mm)",
+                    r.healed_trims, r.trimmed_edges, r.split_edges, r.refit_edges, r.largest_gap
+                ));
+                body = h.body;
+            }
+            Ok((None, r)) => {
+                if r.why_not.is_some() || !r.refused.is_empty() {
+                    eprintln!("import {label}: cusp heal not kept: {:?}; refused {:?}", r.why_not, r.refused);
+                }
+            }
+            Err(x) => eprintln!("import {label}: cusp heal failed: {}", e(x)),
+        }
         let mesh = match mesh_of(&body) {
             Ok(m) => m,
             Err(x) => {
@@ -958,6 +995,9 @@ fn api_import(req: &Value) -> Result<Value, String> {
         BUILT.lock().map_err(|_| "body cache poisoned")?.push((name, body));
         IMPORTED.lock().map_err(|_| "import list poisoned")?.push((name, min, max, counts));
         eprintln!("import {name}: valid {valid} outward {outward} volume {volume:.3} faces {faces}");
+        if let Some(n) = healed_note {
+            problems.insert(0, n);
+        }
         if clamped > 0 {
             problems.insert(0, format!("note: {clamped} spline(s) clamped to their ranges on import (shape unchanged)"));
         }

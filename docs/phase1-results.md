@@ -351,3 +351,18 @@ On that face, one span went to 192 samples and the others stayed at 3–6. The b
 **Ladder (`ladder-run9.md`): 36 of 36 pass.** No case is slower than in run 8. The sphere twist at 1e-3 takes 21.7 s (25.1 s before).
 
 `SC_DEFORM_SERIAL=1` certifies the faces one after another, so the diagnostic trace stays readable.
+
+## Second Fusion 360 part: WingTest 05 (2026-12-18)
+
+A wing (88 B-spline, 3 cone and 65 plane faces, 29873.96 mm³), more complex than VoronoiTest.
+
+**Import.** It imported as invalid on 7 "Bad CurveCusp" warnings: trim curves with a radius of curvature just below the kernel's tolerance (1.2e-4 against 1.4e-4). The kernel counts these warnings as failures. SolidCraft's STEP import runs solidcore's `heal_curve_cusps` for them, and the testbed import now does the same. Here it rebuilt 5 trims and trimmed 2 edges, the largest gap is 3.0e-3 mm, and the result is valid and outward with the volume unchanged. VoronoiTest, the bird and the 29/32 sample files are unchanged.
+
+**Deform.** Every deform was then refused, even a 0.0001° bend. Three kernel prototype fixes:
+1. A trimmed edge ended 2.5e-3 mm from its vertex. The curve refit pinned that end to the moved vertex, so it could never come nearer the bent curve than the gap. Ends are now pinned only where the source curve meets its vertex (1e-7 mm); otherwise the vertex gap is certified with the others.
+2. A healed trim curve lies 3e-3 mm off its edge, so after deformation the trim gap (4.53e-3) passed the shared 450× body-tolerance cap (4.5e-3). The kernel rejects tolerances over 1000×, and only vertex gaps get the 2.02× factor; edge gaps get 1.05×. Edges now have a 900× cap and vertices 490×. Each gap is certified against the old 450× target first and falls back only where that fails, so tolerances on ordinary parts are unchanged.
+3. Two faces have a collapsed boundary (a pole). The source's collapsed row is only collapsed to within rounding, and the interpolated row came out slightly apart: "Bad Surf Pole Approximation", plus a folded net beside it. A boundary whose samples lie within 1e-6 mm of one point now gets exactly one control point.
+
+Bends about Y of 0.0001°, 40° and 90° (11×4×7 lattice, tolerance 0.01 mm) certify valid and outward in about 5 s each. Volumes are 29873.86, 33650.23 and 38089.48. The maximum edge tolerance is 9.9e-3 mm, from the part's loose healed edges; it stays under the kernel's 1e-2 limit for this part.
+
+**Ladder (`ladder-run10.md`):** 36/36, every status, edge tolerance and validity identical to run 9. Deform results now report their failing checks (`problems`) when they are invalid.

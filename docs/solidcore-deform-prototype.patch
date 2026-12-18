@@ -18,7 +18,7 @@ index 03fa897..df67bd7 100644
 +    }
  }
 diff --git a/crates/solidcore-deform/src/deform/brep.rs b/crates/solidcore-deform/src/deform/brep.rs
-index 52cabff..67eb59b 100644
+index 52cabff..1210741 100644
 --- a/crates/solidcore-deform/src/deform/brep.rs
 +++ b/crates/solidcore-deform/src/deform/brep.rs
 @@ -39,7 +39,7 @@ use crate::nurbs::crv_fit::p2::{calc_matrix, cpts_with_matrix, MatrixEnds};
@@ -156,7 +156,41 @@ index 52cabff..67eb59b 100644
      // 3. Precompute and certify refitted edge curves.
      let mut mapped_curves: BTreeMap<EdgeId, Curve> = BTreeMap::new();
      let mut edge_bounds: BTreeMap<EdgeId, f64> = BTreeMap::new();
-@@ -364,17 +439,57 @@ pub fn deform_brep(
+@@ -345,18 +420,21 @@ pub fn deform_brep(
+             continue;
+         };
+         let interval = topo_edge::interval(&out, e)?;
+-        let start_pt = topo_edge::start_vertex(&out, e)?.and_then(|v| {
+-            mapped_vertices
+-                .get(&v)
+-                .copied()
+-                .or_else(|| out.vertex(v).ok().map(|vx| vx.point))
+-        });
+-        let end_pt = topo_edge::end_vertex(&out, e)?.and_then(|v| {
+-            mapped_vertices
+-                .get(&v)
+-                .copied()
+-                .or_else(|| out.vertex(v).ok().map(|vx| vx.point))
+-        });
++        // Prototype (lattice-deform): an end is pinned to its moved vertex only where the source
++        // curve meets that vertex. Imported edges may end within their tolerance of it instead
++        // (seen: 2.5e-3 mm after a cusp heal trimmed the curve); pinned, the fit could never come
++        // nearer Φ∘C than that gap. Unpinned, the vertex gap is certified with the others.
++        let (c0, c1) = (curve.evaluate_point(k, interval.min())?, curve.evaluate_point(k, interval.max())?);
++        let pin = |v: Option<VertexId>, c: Point3| -> Option<Point3> {
++            let v = v?;
++            let at = out.vertex(v).ok()?.point;
++            if diag() && (at - c).length() > 1e-7 {
++                eprintln!("[diag] edge end {:.3e} from its vertex: not pinned", (at - c).length());
++            }
++            ((at - c).length() <= 1e-7).then(|| mapped_vertices.get(&v).copied().unwrap_or(at))
++        };
++        let start_pt = pin(topo_edge::start_vertex(&out, e)?, c0);
++        let end_pt = pin(topo_edge::end_vertex(&out, e)?, c1);
+         let (refitted, bound) = refit_curve(k, curve, interval, start_pt, end_pt, map, fit_tol)?;
+         mapped_curves.insert(e, refitted);
+         edge_bounds.insert(e, bound);
+@@ -364,17 +442,57 @@ pub fn deform_brep(
  
      // Classify closed-solid input by topology (`is_manifold_solid`), never by whether the
      // input volume sign was decided `Positive`.
@@ -222,7 +256,7 @@ index 52cabff..67eb59b 100644
  
      // 5. Certify every rebuilt trim curve and vertex gap against the construction bound and
      //    raise local tolerances strictly to the proved, enclosed gaps.
-@@ -385,14 +500,42 @@ pub fn deform_brep(
+@@ -385,14 +503,42 @@ pub fn deform_brep(
          &surface_bounds,
          &edge_bounds,
          options.tolerance,
@@ -266,7 +300,7 @@ index 52cabff..67eb59b 100644
                  return Err(SolidError::invalid_input(
                      OP,
                      "deformed solid collapsed or inverted",
-@@ -608,6 +751,14 @@ fn refit_surface(
+@@ -608,6 +754,14 @@ fn refit_surface(
      let v0 = domain.v_min();
      let v1 = domain.v_max();
  
@@ -281,7 +315,7 @@ index 52cabff..67eb59b 100644
      let mut nu: usize = 5;
      let mut nv: usize = 5;
  
-@@ -634,9 +785,57 @@ fn refit_surface(
+@@ -634,9 +788,57 @@ fn refit_surface(
          let bsurf = BSplineSurface::from_nurb(nurb, false);
          let candidate = Surface::new(SurfaceKind::BSpline(bsurf));
  
@@ -341,7 +375,7 @@ index 52cabff..67eb59b 100644
                  let next_u = if refine_u && nu < MAX_SAMPLES {
                      (nu.saturating_sub(1) * 2 + 1).min(MAX_SAMPLES)
                  } else {
-@@ -666,12 +865,419 @@ fn refit_surface(
+@@ -666,12 +868,440 @@ fn refit_surface(
      }
  }
  
@@ -560,9 +594,30 @@ index 52cabff..67eb59b 100644
 +    // v direction: the transposed problem, all rows at once (row j holds the nu points).
 +    let rhs: Vec<Vec<f64>> = (0..nv).map(|j| (0..nu).flat_map(|i| [tmp[i][3 * j], tmp[i][3 * j + 1], tmp[i][3 * j + 2]]).collect()).collect();
 +    let x = solve_dense_rows(av, rhs).ok_or_else(singular)?;
-+    let net = (0..nu)
-+        .map(|i| (0..nv).map(|j| Vec3::new(x[j][3 * i], x[j][3 * i + 1], x[j][3 * i + 2]).to_cpoint()).collect())
-+        .collect();
++    let mut pts: Vec<Vec<Vec3>> =
++        (0..nu).map(|i| (0..nv).map(|j| Vec3::new(x[j][3 * i], x[j][3 * i + 1], x[j][3 * i + 2])).collect()).collect();
++    // Prototype (lattice-deform): a boundary the samples collapse to one point (a pole: a wing tip,
++    // a nose) gets exactly one control point along it. Interpolation leaves its row a rounding
++    // apart, which the kernel's check refuses ("Bad Surf Pole Approximation") and which can fold
++    // the net beside it. The surface moves by at most the spread, under 1e-6 mm; certified after.
++    const POLE_SPREAD: f64 = 1e-6;
++    let collapse = |line: &[Vec3]| -> Option<Vec3> {
++        let n = line.len() as f64;
++        let c = line.iter().fold(Vec3::new(0.0, 0.0, 0.0), |a, p| a + *p) * (1.0 / n);
++        line.iter().all(|p| (*p - c).length() <= POLE_SPREAD).then_some(c)
++    };
++    for (gi, ci) in [(0, 0), (nu - 1, nu - 1)] {
++        if let Some(c) = collapse(&grid[gi]) {
++            pts[ci].iter_mut().for_each(|p| *p = c);
++        }
++    }
++    for (gj, cj) in [(0, 0), (nv - 1, nv - 1)] {
++        let col: Vec<Vec3> = grid.iter().map(|r| r[gj]).collect();
++        if let Some(c) = collapse(&col) {
++            pts.iter_mut().for_each(|r| r[cj] = c);
++        }
++    }
++    let net = pts.into_iter().map(|r| r.into_iter().map(|p| p.to_cpoint()).collect()).collect();
 +    crate::nurbs::srf_basic::Surface::new(net, 3, 3, knu_vec, knv_vec)
 +}
 +
@@ -761,7 +816,7 @@ index 52cabff..67eb59b 100644
  /// Certify `|fitted(u, v) - Φ(orig(u, v))| <= tol` across every UV cell of `us × vs`
  /// using rounded-interval Mean-Value Form enclosures.
  fn certify_surface_fit(
-@@ -681,14 +1287,63 @@ fn certify_surface_fit(
+@@ -681,14 +1311,63 @@ fn certify_surface_fit(
      us: &[f64],
      vs: &[f64],
      map: &dyn SpaceMap,
@@ -828,7 +883,7 @@ index 52cabff..67eb59b 100644
      let mut work: Vec<(f64, f64, f64, f64, usize)> = Vec::new();
      for pu in us.windows(2) {
          let &[ua, ub] = pu else { continue };
-@@ -701,11 +1356,12 @@ fn certify_surface_fit(
+@@ -701,11 +1380,12 @@ fn certify_surface_fit(
      let mut worst = 0.0_f64;
      let mut inspected: usize = 0;
      let mut any_uncertified = false;
@@ -842,7 +897,7 @@ index 52cabff..67eb59b 100644
              any_uncertified = true;
              break;
          }
-@@ -732,12 +1388,22 @@ fn certify_surface_fit(
+@@ -732,12 +1412,22 @@ fn certify_surface_fit(
              return Ok(CertOutcome::Uncertifiable);
          };
          let err_mid = v3_sub(fit_mid.p, box_to_v3(phi_mid_box));
@@ -869,7 +924,7 @@ index 52cabff..67eb59b 100644
          }
  
          let u_ivl = Ivl::new(ua, ub);
-@@ -748,11 +1414,14 @@ fn certify_surface_fit(
+@@ -748,11 +1438,14 @@ fn certify_surface_fit(
          let Some(fit_cell) = fit_prep.jet_ivl(u_ivl, v_ivl, 1)? else {
              return Ok(CertOutcome::Uncertifiable);
          };
@@ -889,7 +944,7 @@ index 52cabff..67eb59b 100644
  
          let first_order = if let Some((jac, slack)) = map.enclose_jet(k, cell_box)? {
              let du = u_ivl - Ivl::from(um);
-@@ -768,10 +1437,10 @@ fn certify_surface_fit(
+@@ -768,10 +1461,10 @@ fn certify_surface_fit(
          };
          // A cell the first-order bound certifies keeps that bound; only where it fails is
          // the second-order bound tried.
@@ -903,7 +958,7 @@ index 52cabff..67eb59b 100644
                  k,
                  &orig_prep,
                  &fit_prep,
-@@ -780,29 +1449,68 @@ fn certify_surface_fit(
+@@ -780,29 +1473,68 @@ fn certify_surface_fit(
                  (u_ivl, v_ivl),
                  err_mid,
                  p_mid_box,
@@ -978,7 +1033,7 @@ index 52cabff..67eb59b 100644
  }
  
  /// Second-order (Taylor) bound on `|fitted - Φ∘orig|` over one UV cell, for a map that
-@@ -838,11 +1546,14 @@ fn surface_cell_taylor_bound(
+@@ -838,11 +1570,14 @@ fn surface_cell_taylor_bound(
      ) else {
          return Ok(f64::INFINITY);
      };
@@ -998,7 +1053,7 @@ index 52cabff..67eb59b 100644
      let Some((jac, hess)) = map.enclose_second_jet(k, cell_box)? else {
          return Ok(f64::INFINITY);
      };
-@@ -867,7 +1578,28 @@ fn surface_cell_taylor_bound(
+@@ -867,7 +1602,28 @@ fn surface_cell_taylor_bound(
          v3_add(v3_scale(e_uu, half * ivl_sqr(du)), v3_scale(e_uv, du * dv)),
          v3_scale(e_vv, half * ivl_sqr(dv)),
      );
@@ -1028,7 +1083,7 @@ index 52cabff..67eb59b 100644
  }
  
  /// Second-order (Taylor) bound on `|fitted - Φ∘orig|` over one curve span `t_ivl` about
-@@ -922,6 +1654,24 @@ fn curve_span_taylor_bound(
+@@ -922,6 +1678,24 @@ fn curve_span_taylor_bound(
      Ok(v3_norm_upper(total))
  }
  
@@ -1053,7 +1108,7 @@ index 52cabff..67eb59b 100644
  /// `H(a, b)`: row `r` is `Σ_jk H[r][j][k] a_j b_k`.
  fn hess_apply(h: &Hessian3, a: V3<Ivl>, b: V3<Ivl>) -> V3<Ivl> {
      let row = |m: [[(f64, f64); 3]; 3]| {
-@@ -978,6 +1728,9 @@ fn refit_curve(
+@@ -978,6 +1752,9 @@ fn refit_curve(
          ));
      }
  
@@ -1063,7 +1118,7 @@ index 52cabff..67eb59b 100644
      let mut nt: usize = 9;
      loop {
          let ts = uniform_params(t0, t1, nt);
-@@ -1010,7 +1763,7 @@ fn refit_curve(
+@@ -1010,7 +1787,7 @@ fn refit_curve(
  
          match certify_curve_fit(k, curve, &candidate, &ts, map, tol)? {
              CertOutcome::Certified(bound) => return Ok((candidate, bound)),
@@ -1072,7 +1127,7 @@ index 52cabff..67eb59b 100644
                  if nt >= MAX_SAMPLES {
                      return Err(SolidError::invalid_input(
                          OP,
-@@ -1029,6 +1782,85 @@ fn refit_curve(
+@@ -1029,6 +1806,85 @@ fn refit_curve(
      }
  }
  
@@ -1158,7 +1213,48 @@ index 52cabff..67eb59b 100644
  /// Certify `|fitted(t) - Φ(orig(t))| <= tol` across every span of `ts` using
  /// rounded-interval Mean-Value Form enclosures.
  fn certify_curve_fit(
-@@ -1149,6 +1981,7 @@ fn certify_and_update_tolerances(
+@@ -1080,6 +1936,9 @@ fn certify_curve_fit(
+         };
+         let err_mid = v3_sub(fit_mid, box_to_v3(phi_mid_box));
+         if v3_norm_lower(err_mid) > tol {
++            if diag() {
++                eprintln!("[diag]   curve REAL FIT ERROR >= {:.3e} at t [{ta:.6},{tb:.6}] (depth {depth}); curve {}", v3_norm_lower(err_mid), curve_summary(orig, ts));
++            }
+             return Ok(CertOutcome::NeedsRefine {
+                 refine_u: true,
+                 refine_v: false,
+@@ -1127,6 +1986,9 @@ fn certify_curve_fit(
+             continue;
+         }
+         if depth >= MAX_CERT_DEPTH {
++            if diag() {
++                eprintln!("[diag]   curve LOOSE BOUND {bound:.3e} (1st {first_order:.3e}, mid {:.3e}) at t [{ta:.8},{tb:.8}]; |C'| <= {:.3e}; curve {}", v3_norm_upper(err_mid), v3_norm_upper(orig_dp), curve_summary(orig, ts));
++            }
+             return Ok(CertOutcome::NeedsRefine {
+                 refine_u: true,
+                 refine_v: false,
+@@ -1139,6 +2001,20 @@ fn certify_curve_fit(
+     Ok(CertOutcome::Certified(worst))
+ }
+ 
++/// Diagnostic: a curve's kind, its fitted range and, for a spline, its degree and knots.
++fn curve_summary(c: &Curve, ts: &[f64]) -> String {
++    let kind = format!("{:?}", c.kind());
++    let head: String = kind.split(['(', ' ', '{']).next().unwrap_or("?").into();
++    let mut s = format!("{head} t[{:.6},{:.6}]", ts.first().copied().unwrap_or(0.0), ts.last().copied().unwrap_or(0.0));
++    if let CurveKind::BSpline(b) = c.clone().into_kind() {
++        if let Ok((k, m)) = b.knots(None) {
++            let ks: Vec<String> = k.iter().zip(&m).map(|(x, n)| format!("{x:.5}x{n}")).collect();
++            s += &format!(" degree {:?} knots [{}]", b.degree(), ks.join(", "));
++        }
++    }
++    s
++}
++
+ /// Certify every rebuilt face's UV trim curve gap `|C'(t) - S'(p_eu(t))|` and vertex gap
+ /// over the full parameter interval in rounded interval arithmetic, refusing any uncertified
+ /// or out-of-bound gap and raising edge/vertex tolerances strictly to the proved bounds.
+@@ -1149,90 +2025,161 @@ fn certify_and_update_tolerances(
      surface_bounds: &BTreeMap<FaceId, f64>,
      edge_bounds: &BTreeMap<EdgeId, f64>,
      tol: f64,
@@ -1166,10 +1262,18 @@ index 52cabff..67eb59b 100644
  ) -> Result<()> {
      let mut edge_certified_gap: BTreeMap<EdgeId, f64> = BTreeMap::new();
      let mut vertex_certified_gap: BTreeMap<VertexId, f64> = BTreeMap::new();
-@@ -1157,82 +1990,139 @@ fn certify_and_update_tolerances(
+     // `validate_pointers` rejects edge/vertex tolerances exceeding `1000 * brep.tolerance`.
+     // Tighten the interval enclosure target so even after safety factors (`1.05x` / `2.02x`)
      // every certified edge/vertex tolerance stays strictly below that cap.
-     let max_entity_tol = 450.0 * b.tolerance().max(k.tolerances.zone_tol_3d);
- 
+-    let max_entity_tol = 450.0 * b.tolerance().max(k.tolerances.zone_tol_3d);
+-
++    // Prototype (lattice-deform): one cap per factor, edges' (1.05x: 900x) apart from vertices'
++    // (2.02x: 490x), so an imported edge already loose by most of its share (a cusp-healed
++    // trim, 3e-3 mm against a 1e-5 body tolerance) is not held to the vertices' tighter cap.
++    let base_tol = b.tolerance().max(k.tolerances.zone_tol_3d);
++    let max_entity_tol = 900.0 * base_tol;
++    let max_vertex_tol = 490.0 * base_tol;
++
 +    // Prototype (lattice-deform): the trim-gap proofs only read the body, so they are listed
 +    // first and, where `parallel`, worked out beside each other on the kernel's workers; the
 +    // checks then run over the answers in the original order (same first error, same counts).
@@ -1184,6 +1288,9 @@ index 52cabff..67eb59b 100644
 +        eps_e: f64,
 +        eps_f: f64,
 +        allowed: f64,
++        /// The old single cap's target, tried first: the enclosure refines only until its bound
++        /// is under its target, so a looser target alone would give looser tolerances.
++        tight: f64,
 +    }
 +    let br: &Brep = b;
 +    let mut jobs: Vec<GapJob<'_>> = Vec::new();
@@ -1226,11 +1333,16 @@ index 52cabff..67eb59b 100644
 -                    round_up(tol.max(eps_e + eps_f + b.edge(e)?.tolerance + b.face(f)?.tolerance))
 +                    round_up(tol.max(eps_e + eps_f + br.edge(e)?.tolerance + br.face(f)?.tolerance))
                          .min(max_entity_tol);
-+                jobs.push(GapJob { f, e, edge_curve, uv_curve, surface, interval, eps_e, eps_f, allowed });
++                let tight = allowed.min(max_vertex_tol.min(450.0 * base_tol));
++                jobs.push(GapJob { f, e, edge_curve, uv_curve, surface, interval, eps_e, eps_f, allowed, tight });
 +            }
 +        }
 +    }
-+    let gap_of = |kk: &Kernel, j: &GapJob<'_>| {
++    let gap_of = |kk: &Kernel, j: &GapJob<'_>| -> Result<f64> {
++        let g = enclose_edge_trim_gap(kk, j.edge_curve, j.uv_curve, j.surface, j.interval, j.tight)?;
++        if g.is_finite() && g <= j.tight || j.allowed <= j.tight {
++            return Ok(g);
++        }
 +        enclose_edge_trim_gap(kk, j.edge_curve, j.uv_curve, j.surface, j.interval, j.allowed)
 +    };
 +    let beside = if parallel && jobs.len() > 1 && !solidcore_kernel::works_alone(k) {
@@ -1247,7 +1359,7 @@ index 52cabff..67eb59b 100644
 +                .take(k)?,
 +            None => gap_of(k, j)?,
 +        };
-+        let GapJob { f, e, edge_curve, uv_curve, surface, interval, eps_e, eps_f, allowed } = *j;
++        let GapJob { f, e, edge_curve, uv_curve, surface, interval, eps_e, eps_f, allowed, .. } = *j;
 +        let b = br;
 +        if diag() && !(gap.is_finite() && gap <= allowed) {
 +            let kind = |d: String| -> String { d.split(['(', ' ', '{']).next().unwrap_or("?").into() };
@@ -1306,7 +1418,7 @@ index 52cabff..67eb59b 100644
 +                    },
 +                );
 +                let v_gap = v3_norm_upper(diff);
-+                let v_allowed = round_up(allowed + b.vertex(v)?.tolerance);
++                let v_allowed = round_up(allowed + b.vertex(v)?.tolerance).min(max_vertex_tol);
 +                if !(v_gap.is_finite() && v_gap <= v_allowed) {
 +                    return Err(SolidError::invalid_input(
 +                        OP,
@@ -1357,7 +1469,7 @@ index 52cabff..67eb59b 100644
      }
  
      for (e, gap) in edge_certified_gap {
-@@ -1264,7 +2154,7 @@ fn enclose_edge_trim_gap(
+@@ -1264,7 +2211,7 @@ fn enclose_edge_trim_gap(
      let (u0, u1) = (uv_iv.min(), uv_iv.max());
      if !(t0.is_finite() && t1.is_finite() && t1 > t0 && u0.is_finite() && u1.is_finite() && u1 > u0)
      {
@@ -1366,7 +1478,7 @@ index 52cabff..67eb59b 100644
      }
      let dt_ds = Ivl::from(t1) - Ivl::from(t0);
      let du_ds = Ivl::from(u1) - Ivl::from(u0);
-@@ -1272,13 +2162,24 @@ fn enclose_edge_trim_gap(
+@@ -1272,13 +2219,24 @@ fn enclose_edge_trim_gap(
      let map_u = |s: Ivl| Ivl::from(u0) + s * du_ds;
  
      let Some(srf_prep) = PreparedSurface::of(k, surface)? else {
@@ -1394,7 +1506,7 @@ index 52cabff..67eb59b 100644
      let clamp_dom = |iv: Ivl, lo: f64, hi: f64, pad: f64| -> Option<(Ivl, f64)> {
          if iv.lo < lo - pad || iv.hi > hi + pad {
              return None;
-@@ -1295,26 +2196,26 @@ fn enclose_edge_trim_gap(
+@@ -1295,26 +2253,26 @@ fn enclose_edge_trim_gap(
      while let Some((sa, sb, depth)) = work.pop() {
          inspected += 1;
          if inspected > MAX_CERT_CURVE_SPANS {
@@ -1427,7 +1539,7 @@ index 52cabff..67eb59b 100644
          };
          let err_mid = v3_sub(c_mid, s_mid.p);
          if v3_norm_lower(err_mid) > allowed {
-@@ -1325,10 +2226,10 @@ fn enclose_edge_trim_gap(
+@@ -1325,10 +2283,10 @@ fn enclose_edge_trim_gap(
          let t_ivl = Ivl::new(map_t(s_ivl).lo.max(t0), map_t(s_ivl).hi.min(t1));
          let u_ivl = Ivl::new(map_u(s_ivl).lo.max(u0), map_u(s_ivl).hi.min(u1));
          let Some((_, dc_dt)) = curve_jet_ivl(edge_curve, t_ivl, 1)? else {
@@ -1440,7 +1552,7 @@ index 52cabff..67eb59b 100644
          };
          let bound = if let (Some((us_c, ov_u)), Some((vs_c, ov_v))) = (
              clamp_dom(uv_span.x, su0, su1, pad_u),
-@@ -1348,9 +2249,16 @@ fn enclose_edge_trim_gap(
+@@ -1348,9 +2306,16 @@ fn enclose_edge_trim_gap(
                  );
                  round_up(v3_norm_upper(v3_add(err_mid, rem)) + clamp_slack)
              } else {
@@ -1457,7 +1569,7 @@ index 52cabff..67eb59b 100644
              f64::INFINITY
          };
  
-@@ -1358,7 +2266,7 @@ fn enclose_edge_trim_gap(
+@@ -1358,7 +2323,7 @@ fn enclose_edge_trim_gap(
              worst = worst.max(bound);
              continue;
          }
