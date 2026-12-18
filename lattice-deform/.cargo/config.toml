@@ -1,0 +1,6 @@
+[build]
+# Share the vendored kernel's build output so the kernel is compiled once.
+target-dir = "../vendor/solidcore/bin"
+
+[env]
+RUST_MIN_STACK = "8388608"

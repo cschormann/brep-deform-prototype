@@ -1,0 +1,10 @@
+# Separate git repositories (solidcore mirror with the deform changes on its own branch; SolidCraft clone)
+/vendor/
+
+# Generated: the static viewer's precomputed cases (lattice-deform/examples/export_viewer.rs rebuilds it)
+/viewer/data.js
+
+# Build output and local files
+target/
+.DS_Store
+.claude/settings.local.json

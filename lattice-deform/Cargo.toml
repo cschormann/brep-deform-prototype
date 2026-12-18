@@ -1,0 +1,19 @@
+[package]
+name = "lattice-deform"
+description = "Prototype: trivariate B-spline lattice (FFD) SpaceMap for solidcore's deform_brep"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+solidcore = { path = "../vendor/solidcore/crates/solidcore" }
+cad-geom = { path = "../vendor/solidcore/crates/cad-geom" }
+
+[dev-dependencies]
+solidcore-ops = { path = "../vendor/solidcore/crates/solidcore-ops" }
+solidcore-tess = { path = "../vendor/solidcore/crates/solidcore-tess" }
+solidcore-step = { path = "../vendor/solidcore/crates/solidcore-step" }
+solidcore-record = { path = "../vendor/solidcore/crates/solidcore-record" }
+solidcore-convert = { path = "../vendor/solidcore/crates/solidcore-convert" }
+serde_json = "1"
