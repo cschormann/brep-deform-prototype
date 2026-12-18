@@ -498,9 +498,12 @@
   // ---------------- camera ----------------
   const cam = { target: [0, 0, 20], dist: 120, yaw: -0.95, pitch: 0.45 };
   function eye() { const cp = Math.cos(cam.pitch); return add(cam.target, scl([cp * Math.cos(cam.yaw), cp * Math.sin(cam.yaw), Math.sin(cam.pitch)], cam.dist)); }
+  // The camera's up: the eye's direction of increasing pitch, so the orbit goes over the top and
+  // underneath without a limit (the view turns upside down past the poles instead of stopping).
+  function camUp() { const sp = Math.sin(cam.pitch), cp = Math.cos(cam.pitch); return [-sp * Math.cos(cam.yaw), -sp * Math.sin(cam.yaw), cp]; }
   let VP = null, CSS = { w: 1, h: 1 };
   function computeVP() {
-    VP = M.mul(M.persp(0.6, CSS.w / CSS.h, cam.dist * 0.01, cam.dist * 20), M.lookAt(eye(), cam.target, [0, 0, 1]));
+    VP = M.mul(M.persp(0.6, CSS.w / CSS.h, cam.dist * 0.01, cam.dist * 20), M.lookAt(eye(), cam.target, camUp()));
   }
   function project(p) { // → CSS px [x, y, depth]
     const m = VP, x = m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12], y = m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13];
@@ -712,9 +715,14 @@
     if (Math.hypot(m[0] - drag.m0[0], m[1] - drag.m0[1]) > 3) drag.moved = true;
     if (!drag.moved) return;
     if (drag.kind === 'pan') {
-      const e0 = eye(), f = norm(sub(cam.target, e0)), r = norm(cross(f, [0, 0, 1])), u = cross(r, f), k = cam.dist * 0.0015;
+      const e0 = eye(), f = norm(sub(cam.target, e0)), r = norm(cross(f, camUp())), u = cross(r, f), k = cam.dist * 0.0015;
       cam.target = add(cam.target, add(scl(r, -dx * k), scl(u, dy * k)));
-    } else { cam.yaw -= dx * 0.008; cam.pitch = Math.max(-1.5, Math.min(1.5, cam.pitch + dy * 0.008)); }
+    } else {
+      // Upside down (past a pole), a sideways drag turns the other way round Z to feel the same.
+      cam.yaw -= dx * 0.008 * (Math.cos(cam.pitch) < 0 ? -1 : 1);
+      cam.pitch += dy * 0.008;
+      cam.pitch -= 2 * Math.PI * Math.round(cam.pitch / (2 * Math.PI)); // kept in [-π, π]
+    }
     dirty = true;
   });
   canvas.addEventListener('pointerup', (e) => {
