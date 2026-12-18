@@ -1019,6 +1019,7 @@
         first = first || a.name;
         const ok = a.valid && a.outward;
         lines.push(`${ok ? '<span class="okc">✔</span>' : '<span class="err">⚠</span>'} ${esc(a.name)} · ${kinds(a.faces)} · ${fmt(a.volume)} mm³${ok ? '' : ' · <span class="err">not a valid outward solid</span>'}`);
+        for (const p of (a.problems || []).slice(0, 8)) lines.push(`&nbsp;&nbsp;<span class="${p.startsWith('note:') ? '' : 'err'}">${esc(p)}</span>`);
       }
       for (const x of r.failures) lines.push(`<span class="err">${esc(f.name)}: ${esc(x)}</span>`);
       if (!r.added.length && !r.failures.length) lines.push(`<span class="err">${esc(f.name)}: no solids in the file</span>`);

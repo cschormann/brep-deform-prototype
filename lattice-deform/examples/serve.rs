@@ -670,6 +670,181 @@ impl solidcore_ops::pcurve::Trims for KernelTrims {
     }
 }
 
+/// Clamps a B-spline (knots, control rows of any dimension, homogeneous for a rational one) to
+/// `range`, or to its own domain `[knots[p], knots[n]]`, by knot insertion: both ends get knots of
+/// multiplicity exactly degree + 1 and the knots and points outside are dropped. The curve is
+/// unchanged over the range. End knots repeated more than degree + 1 times are reduced (their
+/// extra basis function is zero over the whole domain). Returns whether anything changed.
+///
+/// Why: some exporters (Fusion 360) write unclamped splines, and the kernel's validity check wants
+/// exactly degree + 1 end knots. And where an edge starts on an existing knot of its pcurve (a
+/// quarter-arc joint), the kernel's own cut of the pcurve to the edge's interval adds a full set
+/// of knots on top of the ones there (seen: 5 at the start of a quadratic); a pcurve already cut
+/// to the interval leaves it nothing to insert.
+fn clamp_spline<const D: usize>(knots: &mut Vec<f64>, pts: &mut Vec<[f64; D]>, range: Option<[f64; 2]>) -> bool {
+    if pts.is_empty() || knots.len() <= pts.len() {
+        return false;
+    }
+    let p = knots.len() - pts.len() - 1;
+    if p == 0 || pts.len() <= p {
+        return false;
+    }
+    let mut changed = false;
+    while pts.len() > p + 1 && knots[p + 1] == knots[0] {
+        knots.remove(0);
+        pts.remove(0);
+        changed = true;
+    }
+    while pts.len() > p + 1 && knots[knots.len() - p - 2] == knots[knots.len() - 1] {
+        knots.pop();
+        pts.pop();
+        changed = true;
+    }
+    let n = pts.len();
+    let (d0, d1) = (knots[p], knots[n]);
+    let [lo, hi] = range.map_or([d0, d1], |[a, b]| [a.max(d0), b.min(d1)]);
+    if !(lo < hi) {
+        return changed;
+    }
+    let is_clamped_at = |k: &[f64], a: f64, b: f64| k[..=p].iter().all(|&x| x == a) && k[k.len() - p - 1..].iter().all(|&x| x == b);
+    if is_clamped_at(knots, lo, hi) {
+        return changed;
+    }
+    // Insert `a` until it has multiplicity p + 1, then drop the knots and points before it.
+    fn clamp_start<const D: usize>(knots: &mut Vec<f64>, pts: &mut Vec<[f64; D]>, p: usize, a: f64) {
+        loop {
+            let s = knots.iter().filter(|&&x| x == a).count();
+            if s >= p + 1 {
+                break;
+            }
+            // Span k: knots[k] <= a < knots[k + 1] (the last of equal knots).
+            let Some(k) = knots.iter().rposition(|&x| x <= a) else { return };
+            let mut q = Vec::with_capacity(pts.len() + 1);
+            for i in 0..=pts.len() {
+                let v = if i + p <= k {
+                    pts[i]
+                } else if i + s > k {
+                    pts[i - 1]
+                } else {
+                    let den = knots[i + p] - knots[i];
+                    let al = if den > 0.0 { (a - knots[i]) / den } else { 0.0 };
+                    std::array::from_fn(|d| al * pts[i][d] + (1.0 - al) * pts[i - 1][d])
+                };
+                q.push(v);
+            }
+            knots.insert(k + 1, a);
+            *pts = q;
+        }
+        let f = knots.iter().position(|&x| x == a).unwrap_or(0);
+        knots.drain(..f);
+        pts.drain(..f);
+    }
+    clamp_start(knots, pts, p, lo);
+    // The end, as the start of the reversed curve.
+    let mut rk: Vec<f64> = knots.iter().rev().map(|x| -x).collect();
+    let mut rp: Vec<[f64; D]> = pts.iter().rev().copied().collect();
+    clamp_start(&mut rk, &mut rp, p, -hi);
+    *knots = rk.iter().rev().map(|x| -x).collect();
+    *pts = rp.into_iter().rev().collect();
+    true
+}
+
+/// Clamps every spline of a record: edge curves and their NURBS forms to their own domains, each
+/// use's pcurve to its edge's interval.
+fn clamp_record(b: &mut solidcore_record::brep::Brep) -> usize {
+    use solidcore_record::brep::{Curve, Curve2, Loop};
+    let curve = |c: &mut Curve| match c {
+        Curve::Spline { knots, points } => clamp_spline(knots, points, None),
+        Curve::RationalSpline { knots, homogeneous } => clamp_spline(knots, homogeneous, None),
+        _ => false,
+    };
+    let mut n = 0;
+    // An edge end a rounding error off a knot of its curve (seen: 3.9999999999976 beside a circle's
+    // quarter-arc joint at 4): snapped onto the knot, and its pcurves' ends with it. Else the kernel,
+    // cutting a pcurve there, takes the new knot for the one beside it and repeats it too often.
+    let mut snapped: Vec<Option<([f64; 2], [f64; 2])>> = vec![None; b.edges.len()];
+    for (i, ed) in b.edges.iter_mut().enumerate() {
+        let ks: Vec<f64> = match ed.nurbs.as_ref().unwrap_or(&ed.curve) {
+            Curve::Spline { knots, .. } | Curve::RationalSpline { knots, .. } => knots.clone(),
+            _ => continue,
+        };
+        let old = ed.interval;
+        let mut new = old;
+        for t in &mut new {
+            let near = 1e-9 * t.abs().max(1.0);
+            if let Some(&k) = ks.iter().find(|&&k| k != *t && (k - *t).abs() < near) {
+                *t = k;
+            }
+        }
+        if new != old && new[0] < new[1] {
+            ed.interval = new;
+            snapped[i] = Some((old, new));
+            n += 1;
+        }
+    }
+    for ed in &mut b.edges {
+        n += usize::from(curve(&mut ed.curve));
+        if let Some(c) = ed.nurbs.as_mut() {
+            n += usize::from(curve(c));
+        }
+    }
+    let intervals: Vec<[f64; 2]> = b.edges.iter().map(|e| e.interval).collect();
+    for f in &mut b.faces {
+        for l in &mut f.loops {
+            if let Loop::Edges { edges } = l {
+                for u in edges {
+                    if let Some(Some((old, new))) = snapped.get(u.edge as usize) {
+                        let ks = match &mut u.pcurve {
+                            Curve2::Spline { knots, .. } | Curve2::RationalSpline { knots, .. } => knots,
+                        };
+                        for k in ks.iter_mut() {
+                            for e in 0..2 {
+                                if *k == old[e] {
+                                    *k = new[e];
+                                }
+                            }
+                        }
+                    }
+                    let range = intervals.get(u.edge as usize).copied();
+                    n += usize::from(match &mut u.pcurve {
+                        Curve2::Spline { knots, points } => clamp_spline(knots, points, range),
+                        Curve2::RationalSpline { knots, homogeneous } => clamp_spline(knots, homogeneous, range),
+                    });
+                }
+            }
+        }
+    }
+    n
+}
+
+/// Diagnostic (`SC_IMPORT_DIAG`): every kernel B-spline curve of `b`, edge or trim, whose end
+/// knots are not repeated exactly degree + 1 times.
+fn unclamped_report(b: &Brep) {
+    use solidcore::curve::curve::p2::CurveKind;
+    let check = |what: String, c: &solidcore::curve::curve::Curve| {
+        if let CurveKind::BSpline(s) = c.clone().into_kind() {
+            if let (Ok(d), Ok((k, m))) = (s.degree(), s.knots(None)) {
+                if m.first() != Some(&(d + 1)) || m.last() != Some(&(d + 1)) {
+                    let show = |v: &[f64]| v.iter().take(6).map(|x| format!("{x:.4}")).collect::<Vec<_>>().join(",");
+                    eprintln!("unclamped {what}: degree {d} knots [{}…] mults {:?}…{:?} ({} knots)", show(&k), &m[..m.len().min(4)], &m[m.len().saturating_sub(3)..], k.len());
+                }
+            }
+        }
+    };
+    for (i, &ed) in b.edge_list().iter().enumerate() {
+        if let Ok(Some(c)) = topo_edge::curve(b, ed) {
+            check(format!("edge {i} (3D)"), c);
+        }
+    }
+    if let Ok(uses) = solidcore::topology::brep::p2::edgeuses(b, None) {
+        for (j, &u) in uses.iter().enumerate() {
+            if let Ok((Some(c), _)) = solidcore::topology::edgeuse::p1::uv_trim_curve(b, u) {
+                check(format!("edge use {j} (UV trim)"), c);
+            }
+        }
+    }
+}
+
 /// Lattice points per axis for a box: the longest side gets 11, the others in proportion,
 /// never fewer than degree + 1 (a thin slab: 4 through its thickness).
 fn counts_for(min: [f64; 3], max: [f64; 3]) -> [usize; 3] {
@@ -691,7 +866,9 @@ fn api_import(req: &Value) -> Result<Value, String> {
     let mut added = Vec::new();
     for (n, s) in solids.solids.iter().enumerate() {
         let label = if many { format!("⇪ {stem} #{}", n + 1) } else { format!("⇪ {stem}") };
-        let body = match Body::from_record(&s.brep, false) {
+        let mut record = s.brep.clone();
+        let clamped = clamp_record(&mut record);
+        let body = match Body::from_record(&record, std::env::var_os("SC_IMPORT_TRUSTED").is_some()) {
             Ok((b, _)) => b,
             Err(x) => {
                 failures.push(format!("{label}: {}", e(x)));
@@ -724,8 +901,49 @@ fn api_import(req: &Value) -> Result<Value, String> {
         }
         let mut k = Kernel::new(&KernelOptions::default());
         let mut copy = solidcore::topology::brep::p3::brep_copy(&mut k, &body.kernel()).map_err(e)?;
-        let valid = matches!(check_brep(&mut k, &mut copy, CheckLevel::Level0), Ok(c) if c.assert_valid == Some(true));
-        let outward = matches!(valid_and_outward_failure(&mut k, &mut copy), Ok(None));
+        // Which checks fail, by name, grouped with a count: the kernel's AssertValid reports
+        // (owner type, test name, message), then the outward test.
+        let mut problems: Vec<String> = Vec::new();
+        let valid = match check_brep(&mut k, &mut copy, CheckLevel::Level0) {
+            Ok(c) => {
+                let mut tally = std::collections::BTreeMap::<String, usize>::new();
+                if std::env::var_os("SC_IMPORT_DIAG").is_some() {
+                    unclamped_report(&copy);
+                }
+                for r in c.failures() {
+                    if std::env::var_os("SC_IMPORT_DIAG").is_some() {
+                        eprintln!("assert report: {r:?}");
+                    }
+                    let what = format!(
+                        "{}: {}{}",
+                        r.owner_type_string.unwrap_or("body"),
+                        r.name,
+                        r.message.as_deref().map(|m| format!(" ({m})")).unwrap_or_default()
+                    );
+                    *tally.entry(what).or_default() += 1;
+                }
+                problems.extend(tally.into_iter().map(|(w, n)| if n > 1 { format!("{w} ×{n}") } else { w }));
+                if !c.pointers.is_passed() {
+                    problems.push("topology pointers inconsistent".into());
+                }
+                c.assert_valid == Some(true)
+            }
+            Err(x) => {
+                problems.push(format!("validity check failed to run: {}", e(x)));
+                false
+            }
+        };
+        let outward = match valid_and_outward_failure(&mut k, &mut copy) {
+            Ok(None) => true,
+            Ok(Some(t)) => {
+                problems.push(format!("solid test: {t:?}"));
+                false
+            }
+            Err(x) => {
+                problems.push(format!("solid test failed to run: {}", e(x)));
+                false
+            }
+        };
         let volume = brep_volume_default(&k, &mut copy, 1e-6).unwrap_or(f64::NAN);
         let faces = surface_kinds(&copy);
         // A name not taken yet (importing the same file again adds a second copy).
@@ -740,7 +958,13 @@ fn api_import(req: &Value) -> Result<Value, String> {
         BUILT.lock().map_err(|_| "body cache poisoned")?.push((name, body));
         IMPORTED.lock().map_err(|_| "import list poisoned")?.push((name, min, max, counts));
         eprintln!("import {name}: valid {valid} outward {outward} volume {volume:.3} faces {faces}");
-        added.push(json!({ "name": name, "valid": valid, "outward": outward, "volume": round(volume), "faces": faces,
+        if clamped > 0 {
+            problems.insert(0, format!("note: {clamped} spline(s) clamped to their ranges on import (shape unchanged)"));
+        }
+        for p in &problems {
+            eprintln!("import {name}: {p}");
+        }
+        added.push(json!({ "name": name, "valid": valid, "outward": outward, "problems": problems, "volume": round(volume), "faces": faces,
             "box": { "min": min.map(round), "max": max.map(round) }, "counts": counts }));
     }
     for f in &failures {
