@@ -23,6 +23,7 @@
   kbd { font:11px ui-monospace, monospace; border:1px solid var(--line); border-bottom-width:2px; border-radius:4px; padding:0 4px; color:var(--muted); margin-left:auto; }
   .map { display:grid; grid-template-columns: 18px 58px 1fr 58px; align-items:center; gap:4px; padding:3px 0; }
   .map input[type=range] { width:100%; }
+  .map.prof { grid-template-columns: 18px 58px 1fr 76px; } .map.prof .val { white-space:nowrap; }
   .map .val { font: 12px ui-monospace, monospace; text-align:right; color:var(--muted); width:100%; box-sizing:border-box; border:1px solid transparent; border-radius:5px; background:transparent; padding:1px 3px; }
   .map input.val:hover { border-color:var(--line); } .map input.val:focus { border-color:var(--accent); color:inherit; background:#fff; outline:none; }
   .seg { display:flex; gap:0; } .seg button { flex:1; padding:4px; border:1px solid var(--line); background:#fff; font:inherit; cursor:pointer; }
@@ -114,6 +115,6 @@
     <div id="legend">drag: orbit · right-drag: pan · wheel: zoom · <b>F</b>: fit · click point: select · ctrl-click: add · shift-drag: box select · gizmo arrows: move · arcs: rotate</div>
   </main>
 </div>
-<script src="live.js?v=28"></script>
+<script src="live.js?v=30"></script>
 </body>
 </html>

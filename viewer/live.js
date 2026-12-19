@@ -221,6 +221,9 @@
     bodies: [], box: null, body: 0, counts: [5, 5, 5], knots: 'clamped', bones: false, pose: [], joint: -1,
     guides: [], curls: [], guide: -1,
     maps: new Set(['twist']), params: { shear: 0.25, taper: [0, 0, 0.5], bend: [0, 38, 0], twist: [0, 0, 90] },
+    // Shared by every programmed deformation: the profile's Start/End sliders (-1 steep, 0 linear,
+    // 1 eases in) and the position (0 start … 1 end) of the section that stays put.
+    profile: { start: 0, end: 0, pos: 0.5 },
     offsets: null, sel: new Set(), influence: 0, falloff: 'smooth', metric: 'steps', limit: 'none', gmode: 'move',
     tol: 0.01, auto: true, lattice: true, edges: true, ghost: false, preview: false,
     version: 0, result: null, resultVersion: -1, inFlight: null, pending: false,
@@ -267,21 +270,61 @@
     const parts = [0, 1, 2].filter((a) => v[a]).map((a) => `${k === 'taper' ? 'along' : 'about'} ${AXN[a]} ${m.fmt(v[a])}`);
     return parts.length ? `${m.label} ${parts.join(' ')}` : null;
   }
+  // ---------------- profile ----------------
+  // How a deformation grows along its axis: f(t) on t = 0 (the cage's low end) … 1, a cubic with
+  // f(0) = 0, f(1) = 1 and end slopes from the Start/End sliders: -1 → 3 (steep), 0 → 1 (linear),
+  // 1 → 0 (eases in). Slopes in [0, 3] keep the cubic monotone, so it never doubles back. Past the
+  // ends (curl or bone moves can push points out of the cage) it carries on straight.
+  const slopeOf = (x) => (x < 0 ? 1 - 2 * x : 1 - x);
+  function profile() {
+    const P = S.profile, s0 = slopeOf(P.start), s1 = slopeOf(P.end);
+    const linear = Math.abs(s0 - 1) < 1e-12 && Math.abs(s1 - 1) < 1e-12;
+    const f = (t) => {
+      if (t <= 0) return s0 * t;
+      if (t >= 1) return 1 + s1 * (t - 1);
+      const t2 = t * t, t3 = t2 * t;
+      return (t3 - 2 * t2 + t) * s0 + (3 * t2 - 2 * t3) + (t3 - t2) * s1;
+    };
+    // The amount at t is value · g(t): zero at the section that stays put (the position).
+    const pos = P.pos, fp = f(pos);
+    return { f, linear, pos, g: (t) => f(t) - fp };
+  }
   function applyMap(kind, p, a, v) { // a = spine axis, v = amount
-    const b = S.box, c = [0, 1, 2].map((i) => (b.min[i] + b.max[i]) / 2);
+    const b = S.box, c = [0, 1, 2].map((i) => (b.min[i] + b.max[i]) / 2), pr = profile();
     const lo = b.min[a], L = b.max[a] - lo, t = (p[a] - lo) / L;
     const u = (a + 1) % 3, w = (a + 2) % 3; // the other two axes, right-handed with a
     const q = p.slice();
     switch (kind) {
-      case 'shear': q[0] = p[0] + v * (p[2] - b.min[2]); return q;
-      case 'taper': { const s = 1 - v * t; q[u] = c[u] + (p[u] - c[u]) * s; q[w] = c[w] + (p[w] - c[w]) * s; return q; }
+      case 'shear': { // leans the Z column: v is the lean over the cage height
+        const lz = b.max[2] - b.min[2], tz = (p[2] - b.min[2]) / lz;
+        q[0] = p[0] + v * lz * pr.g(tz); return q;
+      }
+      case 'taper': { // v: the end's scale is 1 - v times the start's; the position keeps its size
+        const s = (1 - v * pr.f(t)) / (1 - v * pr.f(pr.pos));
+        q[u] = c[u] + (p[u] - c[u]) * s; q[w] = c[w] + (p[w] - c[w]) * s; return q;
+      }
       case 'bend': {
+        // The tangent angle along the spine is φ(t) = θ·g(t), zero at the position, whose section
+        // stays put; the spine is the integral of its tangent, each point offset along the normal.
         const th = v * Math.PI / 180; if (Math.abs(th) < 1e-9) return q;
-        const f = bendFrame(a), s = f.a, e = f.e, r = (b.max[s] - b.min[s]) / th, ang = (p[s] - c[s]) / r, d = p[e] - c[e];
-        q[e] = c[e] + r - (r - d) * Math.cos(ang); q[s] = c[s] + (r - d) * Math.sin(ang); return q;
+        const f = bendFrame(a), s = f.a, e = f.e, Ls = b.max[s] - b.min[s], ts = (p[s] - b.min[s]) / Ls;
+        const sp = b.min[s] + pr.pos * Ls, d = p[e] - c[e], phi = th * pr.g(ts);
+        let xs, xe;
+        if (pr.linear) { // closed form: a circular arc of radius Ls/θ
+          const r = Ls / th; xs = r * Math.sin(phi); xe = r * (1 - Math.cos(phi));
+        } else { // Simpson's rule from the position to ts
+          const n = 64, h = (ts - pr.pos) / n;
+          xs = 0; xe = 0;
+          for (let i = 0; i <= n; i++) {
+            const wgt = i === 0 || i === n ? 1 : i % 2 ? 4 : 2, ph = th * pr.g(pr.pos + i * h);
+            xs += wgt * Math.cos(ph); xe += wgt * Math.sin(ph);
+          }
+          xs *= Ls * h / 3; xe *= Ls * h / 3;
+        }
+        q[s] = sp + xs - d * Math.sin(phi); q[e] = c[e] + xe + d * Math.cos(phi); return q;
       }
       case 'twist': {
-        const ang = t * v * Math.PI / 180, cs = Math.cos(ang), sn = Math.sin(ang), x = p[u] - c[u], y = p[w] - c[w];
+        const ang = pr.g(t) * v * Math.PI / 180, cs = Math.cos(ang), sn = Math.sin(ang), x = p[u] - c[u], y = p[w] - c[w];
         q[u] = c[u] + cs * x - sn * y; q[w] = c[w] + sn * x + cs * y; return q;
       }
       default: return q;
@@ -881,7 +924,10 @@
     const lbl = drag && drag.label ? ` · ${drag.label}` : '';
     const on = Object.keys(MAPS).filter((k) => S.maps.has(k));
     const gl = S.curls.flatMap((c, i) => c.pivots.filter((p) => p.angle).map((p) => `${S.guides[i].name} ${p.mode} ${p.angle}° @${(p.s * 100).toFixed(0)}%${S.guides[i].parent == null && p.toward === 'start' ? '→tail' : ''}`));
-    const parts = [...gl, ...on.map(mapSummary).filter(Boolean)];
+    const progs = on.map(mapSummary).filter(Boolean), P = S.profile;
+    const prof = progs.length && (P.start || P.end || P.pos !== 0.5)
+      ? [`profile ${fmtSlope(P.start)}/${fmtSlope(P.end)} @${P.pos.toFixed(2)}`] : [];
+    const parts = [...gl, ...progs, ...prof];
     const maps = parts.length ? parts.join(' + ') : 'no programmed deformation';
     const bones = S.bones ? (posed() ? ' + bone pose' : ' + bones (rest)') : '';
     $('banner').innerHTML = `${esc(b.name)} · ${maps}${bones}${lbl} — ${state}`;
@@ -948,7 +994,24 @@
       });
       el.appendChild(grp);
     }
+    // The profile and position, shared by every programmed deformation.
+    const grp = document.createElement('div'); grp.className = 'mapgrp' + (S.maps.size ? '' : ' off');
+    const row = (key, lbl, min, max, def, fmt, tip) => `<div class="map prof" title="${tip}"><span></span><span>${lbl}</span><input type="range" data-k="${key}" data-def="${def}" min="${min}" max="${max}" step="0.01" value="${S.profile[key]}"><span class="val">${fmt(S.profile[key])}</span></div>`;
+    grp.innerHTML = `<div class="map prof"><span></span><span>Profile</span><span class="hint">shared · double-click resets</span><span></span></div>`
+      + row('start', 'start', -1, 1, 0, fmtSlope, 'At the start: left steep, flattening towards the middle · centre linear · right eases in, steepening towards the middle')
+      + row('end', 'end', -1, 1, 0, fmtSlope, 'At the end: left steep · centre linear · right eases in')
+      + row('pos', 'position', 0, 1, 0.5, (x) => x.toFixed(2), 'The section that stays put: 0 the start of the shape, 1 its end');
+    grp.querySelectorAll('input[type=range]').forEach((range) => {
+      const k = range.dataset.k, val = range.nextElementSibling, fmt = k === 'pos' ? (x) => x.toFixed(2) : fmtSlope;
+      const set = (x) => { S.profile[k] = x; val.textContent = fmt(x); };
+      range.oninput = () => { set(Number(range.value)); changed(false); };
+      range.onchange = () => changed(true);
+      range.ondblclick = () => { const d = Number(range.dataset.def); range.value = d; set(d); changed(true); };
+    });
+    el.appendChild(grp);
   }
+  // A profile slider's value as shown: its end slope (1 is linear).
+  function fmtSlope(x) { const s = slopeOf(x); return Math.abs(s - 1) < 1e-9 ? 'linear' : `${s < 1 ? 'ease' : 'steep'} ${s.toFixed(2)}`; }
   function buildGuidesUI() {
     const el = $('guides'), sec = $('guidesSec');
     sec.style.display = S.guides.length ? '' : 'none';
