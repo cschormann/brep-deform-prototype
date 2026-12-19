@@ -44,6 +44,8 @@ use solidcore::topology::Brep;
 
 const OP: &str = "lattice_deform";
 
+pub mod exact;
+
 // ---------------------------------------------------------------------------------------------
 // Polynomials (ascending power coefficients in the normalised parameter `s`)
 // ---------------------------------------------------------------------------------------------
@@ -559,7 +561,8 @@ impl LatticeMap {
         }
     }
 
-    fn max_disp(&self) -> f64 {
+    /// The largest control point displacement, mm.
+    pub fn max_disp(&self) -> f64 {
         self.disp
             .iter()
             .flat_map(|d| d.iter())
@@ -1111,7 +1114,7 @@ fn det3(m: &[[Ivl; 3]; 3]) -> Ivl {
 /// avoids that: for any float matrix `C`, `det M = det(C·M) / det C`. With `C ≈ mid(M)⁻¹`,
 /// `C·M` is near the identity with narrow entries, so its interval determinant is tight;
 /// `det C` is evaluated in rounded intervals too, so the sign is rigorous.
-fn det_positive_lower_bound(m: &[[Ivl; 3]; 3]) -> Option<f64> {
+pub(crate) fn det_positive_lower_bound(m: &[[Ivl; 3]; 3]) -> Option<f64> {
     let plain = det3(m);
     let mut best = if plain.lo > 0.0 { Some(plain.lo) } else { None };
     if std::env::var("LATTICE_DET_PRECOND").is_ok_and(|v| v == "0") {

@@ -224,12 +224,16 @@
     // Shared by every programmed deformation: the profile's Start/End sliders (-1 steep, 0 linear,
     // 1 eases in) and the position (0 start … 1 end) of the section that stays put.
     profile: { start: 0, end: 0, pos: 0.5 },
+    // Exact: the programmed deformations as an exact map applied first (server: lattice-deform's
+    // exact::ProcMap), the lattice second, spanning the box of the body as they deform it.
+    exact: false, cmp: null,
     offsets: null, sel: new Set(), influence: 0, falloff: 'smooth', metric: 'steps', limit: 'none', gmode: 'move',
     tol: 0.01, auto: true, lattice: true, edges: true, ghost: false, preview: false,
     version: 0, result: null, resultVersion: -1, inFlight: null, pending: false,
   };
   let axes = null, rest = null, weights = null, preview = null, original = null, resultMesh = null;
   let previewW = null; // per mesh point: Uint16 idx[64], Float32 w[64]
+  let cage = null, exactQ = null, procSig = ''; // the lattice's box; preview points by the exact map
   let dirty = true, previewDirty = true;
 
   // Listed in the order they are applied when combined: taper and twist act about their
@@ -459,7 +463,7 @@
     const F = S.bones ? layerFrames() : null, la = F ? longAxis() : 0;
     const G = S.guides.length && curled() ? prepareGuides() : null;
     return rest.map((r, n) => {
-      const q = programmed(G ? guideMap(G, r) : r);
+      const g = G ? guideMap(G, r) : r, q = S.exact ? g : programmed(g);
       if (!F) return q;
       const f = F[ijk(n)[la]];
       return add(f.J, qrot(f.Q, sub(q, f.R)));
@@ -471,17 +475,76 @@
     return out;
   }
 
-  function rebuildLattice() {
-    const b = S.box, lo = [], hi = [];
+  // The padded axes of box b (as the server's LatticeMap::around_with).
+  function axesOf(b, counts = S.counts) {
+    const lo = [], hi = [];
     for (let a = 0; a < 3; a++) { const pad = Math.max((b.max[a] - b.min[a]) * b.pad, 1e-3); lo.push(b.min[a] - pad); hi.push(b.max[a] + pad); }
-    axes = [0, 1, 2].map((a) => axisOf(lo[a], hi[a], S.counts[a], b.degree, S.knots));
+    return [0, 1, 2].map((a) => axisOf(lo[a], hi[a], counts[a], b.degree, S.knots));
+  }
+  function layAxes() {
+    axes = axesOf(cage);
     rest = []; for (let n = 0; n < nPts(); n++) rest.push(restPt(n));
+  }
+  // Exact mode: the preview points through the exact map, and the cage around them.
+  function procOps() {
+    const ops = [];
+    for (const [k, m] of Object.entries(MAPS)) {
+      if (!S.maps.has(k)) continue;
+      if (!m.axes) { if (S.params[k]) ops.push([k, 2, S.params[k]]); continue; }
+      for (let a = 0; a < 3; a++) if (S.params[k][a]) ops.push([k, a, S.params[k][a]]);
+    }
+    return ops;
+  }
+  function computeExactQ() {
+    if (!S.exact || !preview) { exactQ = null; return; }
+    const P = preview.pts, Q = new Float64Array(P.length);
+    for (let i = 0; i < P.length; i += 3) { const q = programmed([P[i], P[i + 1], P[i + 2]]); Q[i] = q[0]; Q[i + 1] = q[1]; Q[i + 2] = q[2]; }
+    exactQ = Q;
+  }
+  function cageBox() {
+    if (!S.exact || !exactQ || !procOps().length) return S.box;
+    const min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity];
+    for (let i = 0; i < exactQ.length; i += 3) for (let a = 0; a < 3; a++) { min[a] = Math.min(min[a], exactQ[i + a]); max[a] = Math.max(max[a], exactQ[i + a]); }
+    return { min, max, pad: S.box.pad, degree: S.box.degree };
+  }
+  // How far the lattice version of the programmed deformations (the cage on the body's box, its
+  // points moved by them) is from the exact map, over the preview points (up to 4000 of them).
+  function compareLattice() {
+    if (!S.exact || !exactQ || !procOps().length) { S.cmp = null; return; }
+    const ax = axesOf(S.box), cnt = S.counts, id = (i, j, k) => (i * cnt[1] + j) * cnt[2] + k;
+    const C = [];
+    for (let i = 0; i < cnt[0]; i++) for (let j = 0; j < cnt[1]; j++) for (let k = 0; k < cnt[2]; k++) C[id(i, j, k)] = programmed([ax[0].rest[i], ax[1].rest[j], ax[2].rest[k]]);
+    const P = preview.pts, n = P.length / 3, step = Math.max(1, Math.floor(n / 4000));
+    let mx = 0, ss = 0, m = 0;
+    for (let v = 0; v < n; v += step) {
+      const p = [P[3 * v], P[3 * v + 1], P[3 * v + 2]];
+      const [fi, bi] = ax[0].basis(p[0]), [fj, bj] = ax[1].basis(p[1]), [fk, bk] = ax[2].basis(p[2]);
+      const q = [0, 0, 0];
+      for (let a = 0; a < 4; a++) for (let b = 0; b < 4; b++) for (let c = 0; c < 4; c++) {
+        const w = bi[a] * bj[b] * bk[c], o = C[id(fi + a, fj + b, fk + c)];
+        q[0] += w * o[0]; q[1] += w * o[1]; q[2] += w * o[2];
+      }
+      const d = Math.hypot(q[0] - exactQ[3 * v], q[1] - exactQ[3 * v + 1], q[2] - exactQ[3 * v + 2]);
+      mx = Math.max(mx, d); ss += d * d; m++;
+    }
+    S.cmp = { max: mx, rms: Math.sqrt(ss / m) };
+  }
+  // The cage follows the programmed deformations in exact mode; point edits are kept.
+  function recage() {
+    computeExactQ(); cage = cageBox(); layAxes();
+    if (!S.offsets || S.offsets.length !== nPts() * 3) S.offsets = new Float64Array(nPts() * 3);
+    computeWeights(); if (preview) computePreviewWeights(); compareLattice();
+    procSig = JSON.stringify([[...S.maps].sort(), S.params, S.profile, S.exact]);
+  }
+  function rebuildLattice() {
+    computeExactQ(); cage = cageBox(); layAxes();
     S.offsets = new Float64Array(nPts() * 3);
     S.sel.clear(); S.joint = -1; resetPose(); computeWeights();
     if (original) computePreviewWeights();
+    compareLattice();
   }
   function computePreviewWeights() {
-    const Q = preview.pts, N = Q.length / 3, K = 64;
+    const Q = S.exact && exactQ ? exactQ : preview.pts, N = Q.length / 3, K = 64;
     const idx = new Uint16Array(N * K), w = new Float32Array(N * K);
     for (let v = 0; v < N; v++) {
       const [fi, bi] = axes[0].basis(Q[3 * v]), [fj, bj] = axes[1].basis(Q[3 * v + 1]), [fk, bk] = axes[2].basis(Q[3 * v + 2]);
@@ -884,6 +947,7 @@
   // ---------------- certification ----------------
   // `final`: the change is complete (slider released, drag ended) → certify if automatic.
   function changed(final) {
+    if (S.exact && JSON.stringify([[...S.maps].sort(), S.params, S.profile, S.exact]) !== procSig) recage();
     S.version++; previewDirty = true; dirty = true;
     if (final && S.auto) certify();
     status();
@@ -895,7 +959,8 @@
     let res;
     try {
       const r = await fetch('/api/deform', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ body: body.name, tol: S.tol, counts: S.counts, knots: S.knots, points: Array.from(ctrl()) }) });
+        body: JSON.stringify({ body: body.name, tol: S.tol, counts: S.counts, knots: S.knots, points: Array.from(ctrl()),
+          ...(S.exact ? { exact: { ops: procOps(), profile: S.profile }, latticeBox: { min: cage.min, max: cage.max } } : {}) }) });
       res = await r.json();
     } catch (err) { res = { error: String(err) }; }
     S.inFlight = null;
@@ -930,13 +995,14 @@
     const parts = [...gl, ...progs, ...prof];
     const maps = parts.length ? parts.join(' + ') : 'no programmed deformation';
     const bones = S.bones ? (posed() ? ' + bone pose' : ' + bones (rest)') : '';
-    $('banner').innerHTML = `${esc(b.name)} · ${maps}${bones}${lbl} — ${state}`;
+    $('banner').innerHTML = `${esc(b.name)} · ${maps}${S.exact && progs.length ? ' (exact)' : ''}${bones}${lbl} — ${state}`;
     const rows = [];
     if (!r) rows.push(['Status', S.inFlight ? 'computing…' : '–']);
     else {
       const i = r.info;
       rows.push(['Status', i.status === 'ok' ? `<span class="okc">ok</span> — ${i.route}` : '<span class="err">refused</span>']);
       if (i.error) rows.push(['Reason', `<span class="err">${esc(i.error)}</span>`]);
+      if (i.map) rows.push(['Map', esc(i.map)]);
       if (i.tolerance) rows.push(['Tolerance', `${i.tolerance} mm`]);
       if (i.ms != null) rows.push(['Time', `${i.ms} ms`]);
       if (i.status === 'ok') {
@@ -946,6 +1012,7 @@
       }
     }
     rows.push(['Lattice', `${S.counts.join('×')} cubic, ${S.knots}`]);
+    if (S.cmp) rows.push(['Lattice vs exact', `max ${S.cmp.max.toFixed(4)} mm · rms ${S.cmp.rms.toFixed(4)} mm <span class="hint">(the lattice version of these programmed deformations, on the preview points)</span>`]);
     $('info').innerHTML = rows.map(([a, b]) => `<tr><td>${a}</td><td>${b}</td></tr>`).join('');
     $('certify').disabled = !!S.inFlight;
     const exportable = !!(r && r.info.status === 'ok' && r.info.resultId);
@@ -1000,7 +1067,8 @@
     grp.innerHTML = `<div class="map prof"><span></span><span>Profile</span><span class="hint">shared · double-click resets</span><span></span></div>`
       + row('start', 'start', -1, 1, 0, fmtSlope, 'At the start: left steep, flattening towards the middle · centre linear · right eases in, steepening towards the middle')
       + row('end', 'end', -1, 1, 0, fmtSlope, 'At the end: left steep · centre linear · right eases in')
-      + row('pos', 'position', 0, 1, 0.5, (x) => x.toFixed(2), 'The section that stays put: 0 the start of the shape, 1 its end');
+      + row('pos', 'position', 0, 1, 0.5, (x) => x.toFixed(2), 'The section that stays put: 0 the start of the shape, 1 its end')
+      + `<div class="map prof" title="Off: the programmed deformations move the lattice's points (an approximation). On: they are an exact map applied first, and the lattice (point edits, bones) acts on their result."><input type="checkbox" id="exactMap" ${S.exact ? 'checked' : ''}><span>exact</span><span class="hint">procedural first, then lattice</span><span></span></div>`;
     grp.querySelectorAll('input[type=range]').forEach((range) => {
       const k = range.dataset.k, val = range.nextElementSibling, fmt = k === 'pos' ? (x) => x.toFixed(2) : fmtSlope;
       const set = (x) => { S.profile[k] = x; val.textContent = fmt(x); };
@@ -1008,6 +1076,8 @@
       range.onchange = () => changed(true);
       range.ondblclick = () => { const d = Number(range.dataset.def); range.value = d; set(d); changed(true); };
     });
+    const ex = grp.querySelector('#exactMap');
+    ex.onchange = () => { S.exact = ex.checked; recage(); changed(true); };
     el.appendChild(grp);
   }
   // A profile slider's value as shown: its end slope (1 is linear).
@@ -1148,7 +1218,7 @@
     preview = makeMesh(refineMesh(S.bodies[S.body].mesh, diag / 40), false);
     S.ghostMesh = makeMesh(S.bodies[S.body].mesh, true);
     S.result = null; resultMesh = null;
-    computePreviewWeights();
+    if (S.exact) recage(); else computePreviewWeights();
   }
 
   ['countX', 'countY', 'countZ'].forEach((id, a) => {

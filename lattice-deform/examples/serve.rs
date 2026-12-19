@@ -20,7 +20,9 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::time::Instant;
 
+use lattice_deform::exact::{exact_deform, ExactThenLattice, Profile, ProcMap};
 use lattice_deform::{lattice_deform, Knots, LatticeMap, Route};
+use solidcore::deform::Box3;
 use serde_json::{json, Value};
 use solidcore::deform::DeformOptions;
 use solidcore::geom::vector3d::Point3;
@@ -365,7 +367,22 @@ fn api_deform(req: &Value) -> Result<Value, String> {
         .collect::<Result<_, _>>()?;
     let (build, box_min, box_max) = entry(name).ok_or("unknown body")?;
     let knots = if req["knots"].as_str() == Some("uniform") { Knots::Uniform } else { Knots::Clamped };
-    let mut lattice = LatticeMap::around_with(box_min, box_max, PAD, [DEGREE; 3], counts, knots).map_err(e)?;
+    // `exact`: the programmed deformations as an exact map, applied first; the lattice then spans
+    // `latticeBox` (the box of the body as those deform it) and holds the other edits.
+    let exact = &req["exact"];
+    let (lmin, lmax) = if exact.is_object() {
+        let bx = |k: &str| -> Result<[f64; 3], String> {
+            let a = req["latticeBox"][k].as_array().ok_or("missing latticeBox")?;
+            if a.len() != 3 {
+                return Err("bad latticeBox".into());
+            }
+            Ok([0, 1, 2].map(|i| a[i].as_f64().unwrap_or(f64::NAN)))
+        };
+        (bx("min")?, bx("max")?)
+    } else {
+        (box_min, box_max)
+    };
+    let mut lattice = LatticeMap::around_with(lmin, lmax, PAD, [DEGREE; 3], counts, knots).map_err(e)?;
     if pts.len() != nx * ny * nz * 3 {
         return Err(format!("expected {} coordinates, got {}", nx * ny * nz * 3, pts.len()));
     }
@@ -379,6 +396,7 @@ fn api_deform(req: &Value) -> Result<Value, String> {
     }
 
     let t_all = Instant::now();
+    let mut info_map = "lattice";
     let mut stages: Vec<(&str, u64)> = Vec::new();
     let mut lap = Instant::now();
     let mut stage = |name: &'static str, stages: &mut Vec<(&str, u64)>| { stages.push((name, lap.elapsed().as_millis() as u64)); lap = Instant::now(); };
@@ -389,10 +407,40 @@ fn api_deform(req: &Value) -> Result<Value, String> {
     let vol0 = brep_volume_default(&k, &mut src_v, 1e-6).unwrap_or(f64::NAN);
     stage("copy + volume", &mut stages);
     let t = Instant::now();
-    let res = lattice_deform(&mut k, &src, &lattice, &DeformOptions { tolerance: tol, faces: None });
+    let opts = DeformOptions { tolerance: tol, faces: None };
+    let res = if exact.is_object() {
+        let pr = &exact["profile"];
+        let prof = Profile::from_sliders(
+            pr["start"].as_f64().unwrap_or(0.0),
+            pr["end"].as_f64().unwrap_or(0.0),
+            pr["pos"].as_f64().unwrap_or(0.5),
+        );
+        let ops: Vec<(String, usize, f64)> = exact["ops"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|o| Some((o[0].as_str()?.to_string(), o[1].as_u64()? as usize, o[2].as_f64()?)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let proc = ProcMap::new(box_min, box_max, prof, &ops).map_err(e)?;
+        let size = lattice.bounds().iter().map(|b| b.1 - b.0).fold(0.0, f64::max);
+        let identity_lattice = lattice.max_disp() <= 1e-9 * size;
+        info_map = if proc.is_identity() { "lattice" } else if identity_lattice { "exact" } else { "exact, then lattice" };
+        if proc.is_identity() {
+            lattice_deform(&mut k, &src, &lattice, &opts)
+        } else {
+            let pad = |a: usize| ((box_max[a] - box_min[a]) * PAD).max(1e-3);
+            let region: Box3 = std::array::from_fn(|a| (box_min[a] - pad(a), box_max[a] + pad(a)));
+            let map = ExactThenLattice { proc, lattice: (!identity_lattice).then_some(lattice) };
+            exact_deform(&mut k, &src, &map, region, &opts).map(|b| (b, Route::Refit))
+        }
+    } else {
+        lattice_deform(&mut k, &src, &lattice, &opts)
+    };
     let ms = t.elapsed().as_millis() as u64;
     stage("deform", &mut stages);
-    let mut info = json!({ "tolerance": tol, "ms": ms, "volumeBefore": round(vol0), "facesBefore": surface_kinds(&src) });
+    let mut info = json!({ "tolerance": tol, "ms": ms, "volumeBefore": round(vol0), "facesBefore": surface_kinds(&src), "map": info_map });
     let mesh = match res {
         Err(x) => {
             info["status"] = json!("refused");
