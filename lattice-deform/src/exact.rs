@@ -26,6 +26,30 @@ use solidcore::kernel::Kernel;
 
 use crate::{det_positive_lower_bound, FoldCheck, LatticeMap};
 
+/// Sine and cosine enclosed over `x` of any width. `sin_cos_certified` gives up (the whole line)
+/// once its reduced argument passes 1.5 rad, which a box spanning a 90° twist does; split `x`
+/// into pieces under 0.5 rad and join their enclosures, met with [-1, 1].
+fn sin_cos(x: Ivl) -> (Ivl, Ivl) {
+    let w = x.hi - x.lo;
+    if !(w > 0.5) || !w.is_finite() {
+        return sin_cos_certified(x);
+    }
+    let unit = Ivl::new(-1.0, 1.0);
+    if w > 8.0 {
+        return (unit, unit);
+    }
+    let n = (w / 0.5).ceil() as usize;
+    let at = |i: usize| if i == n { x.hi } else { x.lo + w * i as f64 / n as f64 };
+    let (mut s, mut c) = sin_cos_certified(Ivl::new(x.lo, at(1)));
+    for i in 1..n {
+        let (si, ci) = sin_cos_certified(Ivl::new(at(i), at(i + 1)));
+        s = s.hull(si);
+        c = c.hull(ci);
+    }
+    let meet = |a: Ivl| Ivl::new(a.lo.max(-1.0), a.hi.min(1.0));
+    (meet(s), meet(c))
+}
+
 const OP: &str = "exact_deform";
 
 // ---------------------------------------------------------------------------------------------
@@ -146,7 +170,7 @@ impl Num for Jet {
         }
     }
     fn sin_cos(self) -> (Self, Self) {
-        let (s, c) = sin_cos_certified(self.v);
+        let (s, c) = sin_cos(self.v);
         let neg = |x: Ivl| Z - x;
         (self.apply(s, c, neg(s)), self.apply(c, neg(s), neg(c)))
     }
@@ -273,10 +297,10 @@ impl Table {
         for k in 0..PANELS {
             let a = T0 + k as f64 * DT; // exact: DT is a power of two
             let (pm, _, _) = t.phi(Ivl::from(a + 0.5 * DT));
-            let (sm, cm) = sin_cos_certified(pm);
+            let (sm, cm) = sin_cos(pm);
             // h'' over the panel: cos φ'' = -cos φ φ'² - sin φ φ'', sin φ'' = -sin φ φ'² + cos φ φ''
             let (p, p1, p2) = t.phi(Ivl::new(a, a + DT));
-            let (s, c) = sin_cos_certified(p);
+            let (s, c) = sin_cos(p);
             let hc = Z - c * p1 * p1 - s * p2;
             let hs = Z - s * p1 * p1 + c * p2;
             acc = [acc[0] + dt * cm + r * hc, acc[1] + dt * sm + r * hs];
@@ -294,10 +318,10 @@ impl Table {
         let k = (fk as usize).min(PANELS);
         let tk = T0 + k as f64 * DT;
         let (p, p1, _) = self.phi(t);
-        let (s, c) = sin_cos_certified(p);
+        let (s, c) = sin_cos(p);
         let (h, dh) = if sine { (s, c * p1) } else { (c, Z - s * p1) };
         let (pw, _, _) = self.phi(Ivl::new(tk, t.hi.max(tk)));
-        let (sw, cw) = sin_cos_certified(pw);
+        let (sw, cw) = sin_cos(pw);
         let hw = if sine { sw } else { cw };
         let i = usize::from(sine);
         let v = self.nodes[k][i] + (t - Ivl::from(tk)) * hw;
@@ -761,6 +785,23 @@ mod tests {
 
     /// The linear profile reproduces the viewer's closed-form arc: the section at the position
     /// stays put and the ends turn by the bend's angle between them.
+    #[test]
+    fn wide_sin_cos_stays_bounded() {
+        // A box across a whole 90° twist: the plain enclosure gives up here.
+        for (lo, hi) in [(0.0, 1.6), (-0.01, 1.59), (-3.0, 3.5), (0.2, 0.3), (1.0, 7.5)] {
+            let (s, c) = sin_cos(Ivl::new(lo, hi));
+            assert!(s.lo >= -1.0 && s.hi <= 1.0 && c.lo >= -1.0 && c.hi <= 1.0);
+            for i in 0..=200 {
+                let x = lo + (hi - lo) * i as f64 / 200.0;
+                assert!(s.lo <= x.sin() && x.sin() <= s.hi, "sin {x} not in {s:?}");
+                assert!(c.lo <= x.cos() && x.cos() <= c.hi, "cos {x} not in {c:?}");
+            }
+            if hi - lo < 2.0 {
+                assert!(s.hi - s.lo < 1.2 && c.hi - c.lo < 1.2, "loose: {s:?} {c:?}");
+            }
+        }
+    }
+
     #[test]
     fn linear_bend_is_an_arc() {
         let m = ProcMap::new([-10.0, -10.0, 0.0], [10.0, 10.0, 40.0], Profile::from_sliders(0.0, 0.0, 0.5), &[("bend".into(), 1, 90.0)]).unwrap();

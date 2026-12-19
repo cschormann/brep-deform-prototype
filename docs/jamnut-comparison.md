@@ -38,6 +38,7 @@ them in parallel (`as_sync`), which the copy built against theirs had to leave o
 4. **Our kernel is more robust on the variable-fillet block.** On their kernel every route
    refuses it ("surface deformation fit could not be certified"), the lattice included. On ours
    the lattice route certifies all of them and our exact bend certifies; our exact twists refuse.
+   Both refusals are diagnosed below, under *Variable-fillet diagnosis*.
 5. **Our exact map on their kernel is slow for the eased twist** (block at 1e-3: 76 s, against
    1.65 s on our kernel), and the block with a hole refuses there at 1e-3 (trim gap). Their kernel
    doubles the whole sample grid and has no span-wise refinement. Our map gives no third
@@ -90,3 +91,59 @@ them in parallel (`as_sync`), which the copy built against theirs had to leave o
 | block-hole | twist90 | 2904 ms · BSpline×7 · 12716.27 · 1.04e-3 | 4831 ms · BSpline×7 · 13989.39 · 1.05e-3 | 3517 ms · BSpline×7 · 13989.38 · 1.87e-5 | 828 ms · BSpline×5 Plane×2 · 13989.38 · 1.00e-5 |
 | block-hole | twist90 eased | 7085 ms · BSpline×7 · 12278.00 · 1.05e-3 | 11473 ms · BSpline×7 · 13989.37 · 1.05e-3 | refused (trim gap), 99021 ms | 1027 ms · BSpline×5 Plane×2 · 13989.37 · 1.00e-5 |
 | block-hole | bend90 | 6986 ms · BSpline×7 · 12714.84 · 1.04e-3 | 4551 ms · BSpline×7 · 13989.39 · 1.05e-3 | 8200 ms · BSpline×7 · 13989.38 · 1.70e-4 | 156 ms · BSpline×3 Cone×2 Plane×2 · 13989.38 · 1.00e-5 |
+
+## Variable-fillet diagnosis
+
+The variable fillet is a `ProceduralBlend` face, which has no `PreparedSurface` of its own.
+There were two separate causes.
+
+**Our exact twist (map bug, fixed).** Our kernel certifies a blend face against its NURBS net
+(`blend_net_cost`), paying `L·b` for the net's distance bound `b`. Here `L` comes from
+`enclose_jet` over the net's control box, which spans the whole edge: z from −0.06 to 40.4, a
+twist angle over 1.5 rad wide. `cad_geom`'s `sin_cos_certified` returns the whole line once the
+reduced argument passes 1.5 rad, so the Jacobian was infinite, `enclose_jet` gave `None`, and
+the face counted as uncertifiable. The bend never builds a box that wide, so it worked.
+`exact.rs` now splits a wide angle interval into pieces under 0.5 rad and joins their enclosures
+(test `wide_sin_cos_stays_bounded`). All 12 variable-fillet cases now certify on our kernel:
+
+| Tol | Case | Lattice | Our exact (fixed) |
+|---|---|---|---|
+| 1e-2 | twist90 | 646 ms · 14442.43 · 4.72e-3 | 497 ms · 15888.73 · 4.72e-3 |
+| 1e-2 | twist90 eased | 1199 ms · 13944.48 · 4.71e-3 | 1525 ms · 15888.44 · 4.28e-3 |
+| 1e-2 | bend90 | 516 ms · 14477.22 · 4.71e-3 | 640 ms · 15928.66 · 3.78e-3 |
+| 1e-3 | twist90 | 4404 ms · 14442.43 · 1.05e-3 | 3591 ms · 15888.61 · 1.03e-3 |
+| 1e-3 | twist90 eased | 6687 ms · 13944.48 · 1.05e-3 | 21719 ms · 15888.61 · 1.05e-3 |
+| 1e-3 | bend90 | 2850 ms · 14477.22 · 1.05e-3 | 2783 ms · 15928.55 · 9.46e-4 |
+
+**jamnut's kernel (missing feature).** Upstream solidcore, and so jamnut's branch, returns
+`Uncertifiable` for any source face without a `PreparedSurface`, whatever the map. Blend support
+is our kernel's own addition (6af11a5: `PreparedSurface::of_blend_net` in `surface_map.rs`,
+`blend_net_cost` and the head of `certify_surface_fit` in `brep.rs`).
+
+**What a merge does with it.** Both pieces merge without conflicts: `surface_map.rs` merges
+cleanly, and the blend head of `certify_surface_fit` sits outside the conflict hunks. As a
+check, only those pieces (about 80 lines) were ported into a scratch copy of jamnut's kernel,
+and the variable fillet was rerun there (serial):
+
+| Tol | Case | Lattice | Our exact (fixed) | jamnut exact |
+|---|---|---|---|---|
+| 1e-2 | twist90 | 2493 ms · 1.88e-3 | 1940 ms · 2.80e-3 | refused (sample budget), 421 ms |
+| 1e-2 | twist90 eased | 2329 ms · 3.87e-3 | 12833 ms · 2.24e-3 | refused (sample budget), 31296 ms |
+| 1e-2 | bend90 | 2309 ms · 1.65e-3 | 2083 ms · 4.48e-3 | 401 ms · BSpline×3 Cone×2 Plane×2 · 8.33e-4 |
+| 1e-3 | twist90 | 9980 ms · 4.70e-4 | 7992 ms · 8.10e-5 | refused (sample budget), 286 ms |
+| 1e-3 | twist90 eased | 9978 ms · 1.52e-4 | refused (sample budget), 74988 ms | refused (sample budget), 633 ms |
+| 1e-3 | bend90 | 9316 ms · 3.89e-4 | 8231 ms · 1.70e-4 | 652 ms · BSpline×3 Cone×2 Plane×2 · 1.00e-5 |
+
+Volumes match the runs on our kernel. So in a merged kernel:
+
+- **The lattice route certifies the variable fillet** once the blend support is in. Edge
+  tolerances come out tighter than on our kernel (1.5e-4 to 4.7e-4 at 1e-3, against 1.05e-3).
+  Times here are serial and 2–4× ours; the merge keeps `as_sync`.
+- **Twists of the blend still need our span-wise refinement** (b6d4558). On their kernel the
+  fillet face runs out of samples ("exceeded sample budget") for jamnut's twists and for our
+  eased twist at 1e-3, which our kernel certifies. Their refinement doubles the whole grid, and
+  our per-span refinement sits in the large `refit_surface` conflict. That conflict decides
+  whether twists of blend faces keep working.
+- jamnut's exact twist fails fast (286–633 ms) in all but one case, which suggests something
+  beyond the grid budget, possibly its piece handling on a face that is not a `PreparedSurface`.
+  Not investigated: their kernel has no diagnostic output.
