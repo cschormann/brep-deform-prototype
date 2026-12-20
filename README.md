@@ -37,7 +37,9 @@ Tests: `cargo test --release --lib` in `lattice-deform/`; the kernel's deform te
 `cargo test --release -p solidcore-deform --lib` in `vendor/solidcore/`.
 
 Kernel switches for diagnosis (environment variables): `SC_DEFORM_DIAG=1` prints the refit and
-certification steps; `docs/jamnut-comparison.md` lists the others.
+certification steps; `SC_DEFORM_HOOKS=0` turns off the exact map's kernel hooks (exact images,
+kept-straight directions, third derivatives) to compare; `docs/jamnut-comparison.md` lists the
+others.
 
 ## The kernel changes
 
@@ -45,8 +47,8 @@ certification steps; `docs/jamnut-comparison.md` lists the others.
 adds span-wise refitting, procedural-blend support, parallel face fits and certification fixes in
 `solidcore-deform`, and a trial merge of the solidcore changes from
 [jamnut/solidcraft, branch bend-twist](https://github.com/jamnut/solidcraft/tree/bend-twist)
-(exact bend and twist maps, third-order bounds, map pieces), with fixes found by comparing the
-two. See `docs/jamnut-comparison.md`.
+(exact bend and twist maps, third-order bounds, map pieces) and of his taper (branch `taper`),
+with fixes found by comparing the two. See `docs/jamnut-comparison.md`.
 
 ## Licence
 

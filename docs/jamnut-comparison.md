@@ -300,3 +300,49 @@ that is close to, but not, the identity. The fillet is certified through its con
 a cost of L times the net's distance (1.3e-6), and L, the composite's stretch bound over the
 net's box, comes out at 4741, so the cost (6.1e-3) is over the tolerance. That is in our blend
 handling, not in the merge.
+
+## jamnut's taper, and kernel hooks for our exact map
+
+**Taper.** jamnut's `taper` branch (on SolidCraft 0.68) adds a taper map and operation in
+solidcore and leaves his bend and twist files as they were. Both are copied into the kernel
+branch as is (34d85d1); his 10 taper operation tests and 6 map tests pass on it.
+
+**Hooks.** The kernel asks a map for optional hooks: exact images of faces and edges, directions
+it keeps straight (a face ruled along one needs only its two edge lines fitted), smooth pieces,
+and third derivatives. Our exact map (`lattice-deform/src/exact.rs`) now gives them where they
+hold, and only when no lattice edit follows it (a lattice keeps no line straight):
+
+- A lone twist or taper under any profile, or a bend with a linear profile, is exactly one of
+  jamnut's maps over the body's box (our profile is a cubic, which his laws can state). The map
+  builds that twin, checks it against itself at 27 points of the box, and takes the exact images
+  and third derivatives from it (from the piece between the twist's or taper's end planes;
+  third derivatives only over boxes inside them, where the two maps agree).
+- Any chain whose steps share the axis they act across, with every step but the last leaving
+  that coordinate alone (twist then taper, twist then bend), keeps every direction square to
+  it straight. The stretch bound comes from our own derivative enclosure.
+
+`SC_DEFORM_HOOKS=0` turns them off. A kernel bug the hooks exposed is fixed (4075c54): an exact
+image that is the face's own plane, with its points moved within it (a taper's end face), kept
+the old face's parameter range, so the moved trims fell outside it and the deform was silently
+redone without exact images. That also affected jamnut's own taper of a box.
+
+**Results** (testbed server, six built-in bodies, eight deforms, hooks against no hooks; every
+case certifies both ways with the same volume):
+
+| Deform | 0.01 mm | 0.001 mm | Faces kept exact |
+|---|---|---|---|
+| Bend 90° (linear profile) | 0.9 s vs 5.0 s (5.7×) | 3.0 s vs 20.1 s (6.7×) | planes, surfaces of revolution |
+| Taper | 1.9 s vs 3.0 s (1.6×) | 6.6 s vs 10.9 s (1.6×) | end planes |
+| Twist 90° | 3.0 s vs 4.4 s (1.5×) | 11.8 s vs 17.3 s (1.5×) | end planes |
+| Eased twist | 5.2 s vs 6.7 s (1.3×) | 17.9 s vs 23.7 s (1.3×) | end planes |
+| Eased bend, shear, twist + taper, twist + bend | unchanged | unchanged | none |
+
+The sphere gains most from the third derivatives (twist at 0.01 mm: 0.44 s against 1.66 s).
+The chains and the other steps get no measurable gain yet: the kept-straight directions apply
+to few of these test faces. An exact plane rule for chains (a plane square to an axis every
+step leaves alone maps into itself) was tried and dropped: where the map moves points within
+such a plane in a way that isn't a rigid motion or scaling (a shear, an eased bend's side
+faces), the kernel keeps the old trims on it and fails.
+
+The 108-case comparison on the kernel with the taper and the plane fix: all certify, totals
+unchanged (jamnut's map 28 s, ours 79 s, lattice 133 s).

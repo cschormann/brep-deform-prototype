@@ -19,7 +19,14 @@
 use std::ops::{Add, Mul, Sub};
 
 use cad_geom::interval::{sin_cos_certified, Ivl};
-use solidcore::deform::{Box3, Hessian3, Jacobian3, JetEnclosure, SecondJetEnclosure, SpaceMap};
+use solidcore::deform::{
+    BendMap, Box3, Hessian3, Jacobian3, JetEnclosure, Law, SecondJetEnclosure, SpaceMap, TaperMap, ThirdJetEnclosure,
+    TwistMap,
+};
+use solidcore::curve::curve::Curve;
+use solidcore::geom::extent1d::Extent1d;
+use solidcore::geom::extent2d::Extent2d;
+use solidcore::surface::surface::Surface;
 use solidcore::error::{Result, SolidError};
 use solidcore::geom::vector3d::Point3;
 use solidcore::kernel::Kernel;
@@ -383,6 +390,32 @@ pub struct ProcMap {
     ops: Vec<Op>,
     /// Float evaluation error to cover (the bend tables'), mm.
     slack: f64,
+    /// For a lone twist, taper or circular bend: jamnut's map that is the same map on the box
+    /// ([`Twin`]), whose exact images and third derivatives the hooks take.
+    twin: Option<Twin>,
+}
+
+/// jamnut's map equal to a lone programmed deformation over the body's box (checked at points
+/// of it when made). Its exact images (`exact_surface`, `exact_curve`) are taken from it as
+/// they are; its third-derivative enclosures only over boxes where the two maps agree.
+#[derive(Clone, Debug)]
+enum Twin {
+    /// The twist or taper; their exact images come from the piece within the start and end planes.
+    Twist(TwistMap),
+    Taper(TaperMap),
+    Bend(BendMap),
+}
+
+impl Twin {
+    /// The smooth map the hooks ask: the twist's or taper's piece within its two planes (which
+    /// is the whole map between them, its law unclamped), the bend itself.
+    fn with<R>(&self, f: impl FnOnce(&dyn SpaceMap) -> R) -> Option<R> {
+        match self {
+            Twin::Twist(m) => m.pieces().get(1).map(|p| f(p.as_ref())),
+            Twin::Taper(m) => m.pieces().get(1).map(|p| f(p.as_ref())),
+            Twin::Bend(m) => Some(f(m)),
+        }
+    }
 }
 
 /// The bend's spine axis (the longer of the two besides `k`, ties preferring Z, then X) and the
@@ -393,6 +426,14 @@ fn bend_frame(min: [f64; 3], max: [f64; 3], k: usize) -> (usize, usize) {
     let rank = |i: usize| ext(i) + if i == 2 { 1e-6 } else if i == 0 { 5e-7 } else { 0.0 };
     let a = if rank(o[0]) >= rank(o[1]) { o[0] } else { o[1] };
     (a, if o[0] == a { o[1] } else { o[0] })
+}
+
+/// Whether `op` leaves coordinate `i` where it is.
+fn preserves(op: &Op, i: usize) -> bool {
+    match op {
+        Op::Shear { .. } => i != 0,
+        Op::Taper { axis, .. } | Op::Twist { axis, .. } | Op::Bend { axis, .. } => i == *axis,
+    }
 }
 
 impl ProcMap {
@@ -429,7 +470,110 @@ impl ProcMap {
             });
         }
         let c = std::array::from_fn(|a| 0.5 * (min[a] + max[a]));
-        Ok(Self { min, max, c, prof, ops: out, slack })
+        let mut m = Self { min, max, c, prof, ops: out, slack, twin: None };
+        m.twin = m.make_twin();
+        Ok(m)
+    }
+
+    /// The profile as one of jamnut's laws in `u = t`: `f(u) - f(pos)`, and `f(u)` alone.
+    fn law(&self, minus_fpos: bool) -> Law {
+        let p = &self.prof;
+        let u = Law::var;
+        let f = u()
+            .times(Law::constant(p.s0))
+            .plus(u().powi(2).times(Law::constant(p.c2)))
+            .plus(u().powi(3).times(Law::constant(p.c3)));
+        if minus_fpos {
+            f.minus(Law::constant(p.fpos))
+        } else {
+            f
+        }
+    }
+
+    /// jamnut's map equal to this one over the box, for a lone twist, taper or bend with a
+    /// linear profile (his bends are circular); `None` for anything else, or where his map,
+    /// checked at the box's corners, edge middles and centre, is not this one.
+    fn make_twin(&self) -> Option<Twin> {
+        let [op] = self.ops.as_slice() else { return None };
+        let (min, max, c) = (self.min, self.max, self.c);
+        let unit = |a: usize| -> [f64; 3] { std::array::from_fn(|i| if i == a { 1.0 } else { 0.0 }) };
+        let mut tries: Vec<Twin> = Vec::new();
+        match op {
+            Op::Twist { axis, v } => {
+                let a = *axis;
+                let mut o = c;
+                o[a] = min[a];
+                if let Ok(m) = TwistMap::with_law(o, unit(a), max[a] - min[a], v.to_radians(), self.law(true)) {
+                    tries.push(Twin::Twist(m));
+                }
+            }
+            Op::Taper { axis, v } => {
+                let a = *axis;
+                let mut o = c;
+                o[a] = min[a];
+                // s(u) = (1 - v f(u)) / d0 = 1 + (K - 1) F(u)
+                let d0 = 1.0 - v * self.prof.fpos;
+                let k_end = (1.0 - v) / d0;
+                let (k, scale_by) = if (k_end - 1.0).abs() > 1e-9 { (k_end, k_end - 1.0) } else { (2.0, 1.0) };
+                let s_minus_1 = Law::constant(1.0 / d0 - 1.0).minus(self.law(false).times(Law::constant(v / d0)));
+                let law = s_minus_1.times(Law::constant(1.0 / scale_by));
+                if let Ok(m) = TaperMap::with_law(o, unit(a), None, max[a] - min[a], k, law) {
+                    tries.push(Twin::Taper(m));
+                }
+            }
+            Op::Bend { axis, v, table: None } => {
+                // A circle of radius ls / θ about the axis `k`, the section at `pos` kept.
+                let th = v.to_radians();
+                let (sx, ex) = bend_frame(min, max, *axis);
+                let ls = max[sx] - min[sx];
+                let r = ls / th;
+                let mut o = c;
+                o[sx] = min[sx] + self.prof.pos * ls;
+                o[*axis] = 0.0;
+                for ns in [1.0, -1.0] {
+                    for as_ in [1.0, -1.0] {
+                        let n: [f64; 3] = std::array::from_fn(|i| if i == ex { ns } else { 0.0 });
+                        let ax: [f64; 3] = std::array::from_fn(|i| if i == *axis { as_ } else { 0.0 });
+                        if let Ok(m) = BendMap::new(o, n, ax, r.abs()) {
+                            tries.push(Twin::Bend(m));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        let k = Kernel::new(&solidcore::kernel::KernelOptions::default());
+        let size = (0..3).map(|a| max[a] - min[a]).fold(0.0, f64::max).max(1.0);
+        tries.into_iter().find(|t| {
+            t.with(|m| {
+                (0..27).all(|i| {
+                    let f = [i % 3, (i / 3) % 3, i / 9].map(|j| j as f64 / 2.0);
+                    let p: [f64; 3] = std::array::from_fn(|a| min[a] + f[a] * (max[a] - min[a]));
+                    let want = self.eval(p);
+                    m.map_point(&k, Point3::new(p[0], p[1], p[2]))
+                        .is_ok_and(|q| (0..3).all(|r| ([q.x, q.y, q.z][r] - want[r]).abs() <= 1e-9 * size))
+                })
+            })
+            .unwrap_or(false)
+        })
+    }
+
+    /// The axis along which every step is affine on the planes square to it, with every step
+    /// but the last leaving that coordinate alone: the map then takes each such plane to a
+    /// plane affinely, so it keeps every direction square to the axis straight (evenly).
+    fn slice_axis(&self) -> Option<usize> {
+        let planar = |op: &Op| match op {
+            Op::Shear { .. } => 2,
+            Op::Taper { axis, .. } | Op::Twist { axis, .. } => *axis,
+            Op::Bend { axis, .. } => bend_frame(self.min, self.max, *axis).0,
+        };
+        let first = planar(self.ops.first()?);
+        let n = self.ops.len();
+        self.ops
+            .iter()
+            .enumerate()
+            .all(|(i, op)| planar(op) == first && (i + 1 == n || preserves(op, first)))
+            .then_some(first)
     }
 
     pub fn is_identity(&self) -> bool {
@@ -674,6 +818,86 @@ impl SpaceMap for ExactThenLattice {
         }
         Some(self)
     }
+
+    // The hooks hold only for the programmed map alone: a lattice edit after it keeps no line
+    // straight and no surface's kind. `SC_DEFORM_HOOKS=0` turns them off (to compare).
+
+    /// A lone twist or taper's third derivatives from its twin, over a box between its start
+    /// and end planes (outside them ours runs on straight and his piece does not); a circular
+    /// bend's anywhere.
+    fn enclose_third_jet(&self, k: &Kernel, p_box: Box3) -> Result<Option<ThirdJetEnclosure>> {
+        let Some(twin) = self.hooks() else { return Ok(None) };
+        let inside = |a: usize| p_box[a].0 >= self.proc.min[a] && p_box[a].1 <= self.proc.max[a];
+        let ok = match (twin, self.proc.ops.first()) {
+            (Twin::Bend(_), _) => true,
+            (_, Some(Op::Twist { axis, .. } | Op::Taper { axis, .. })) => inside(*axis),
+            _ => false,
+        };
+        if !ok {
+            return Ok(None);
+        }
+        twin.with(|m| m.enclose_third_jet(k, p_box)).unwrap_or(Ok(None))
+    }
+
+    /// The twin's exact image. (A plane square to an axis every step leaves alone maps into
+    /// itself, but where the map moves its points within it the kernel keeps the face's old
+    /// trims on it, so such planes are refitted.)
+    fn exact_surface(&self, k: &Kernel, surface: &Surface, domain: &Extent2d) -> Result<Option<Surface>> {
+        match self.hooks() {
+            Some(twin) => Ok(twin.with(|m| m.exact_surface(k, surface, domain)).transpose()?.flatten()),
+            None => Ok(None),
+        }
+    }
+
+    /// The twin's exact image of the edge.
+    fn exact_curve(&self, k: &Kernel, curve: &Curve, interval: Extent1d) -> Result<Option<(Curve, Extent1d)>> {
+        if !self.hooks_on() {
+            return Ok(None);
+        }
+        match &self.proc.twin {
+            Some(twin) => Ok(twin.with(|m| m.exact_curve(k, curve, interval)).transpose()?.flatten()),
+            None => Ok(None),
+        }
+    }
+
+    /// Every direction square to the slice axis ([`ProcMap::slice_axis`]), with the stretch
+    /// bound from our own derivative enclosure over the box (`sqrt(|J|_1 |J|_inf)`).
+    fn straight_direction_near(&self, k: &Kernel, p_box: Box3, dir: [f64; 3]) -> Result<Option<([f64; 3], f64)>> {
+        k.check_cancelled(OP)?;
+        if !self.hooks_on() {
+            return Ok(None);
+        }
+        let Some(a) = self.proc.slice_axis() else { return Ok(None) };
+        let len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
+        if !(len.is_finite() && len > 0.0) || (dir[a] / len).abs() > 1e-6 {
+            return Ok(None);
+        }
+        let mut kept = dir;
+        kept[a] = 0.0;
+        let kl = (kept[0] * kept[0] + kept[1] * kept[1] + kept[2] * kept[2]).sqrt();
+        if !(kl > 0.0) {
+            return Ok(None);
+        }
+        let kept = kept.map(|x| x / kl);
+        let Some((j, _, _)) = self.proc.jac_hess(p_box) else { return Ok(None) };
+        let n_inf = (0..3).map(|r| (0..3).map(|c| j[r][c].mag()).sum::<f64>()).fold(0.0, f64::max);
+        let n_one = (0..3).map(|c| (0..3).map(|r| j[r][c].mag()).sum::<f64>()).fold(0.0, f64::max);
+        let lip = (n_inf * n_one).sqrt() * (1.0 + 1e-9);
+        Ok(lip.is_finite().then_some((kept, lip)))
+    }
+}
+
+impl ExactThenLattice {
+    fn hooks_on(&self) -> bool {
+        self.lattice.is_none() && std::env::var_os("SC_DEFORM_HOOKS").is_none_or(|v| v != "0")
+    }
+    fn hooks(&self) -> Option<&Twin> {
+        if self.hooks_on() {
+            self.proc.twin.as_ref()
+        } else {
+            None
+        }
+    }
 }
 
 /// Deforms `brep` by the exact programmed deformations, then the lattice: proves the composite
@@ -716,6 +940,41 @@ mod tests {
             out.push(ProcMap::new(min, max, p, &all).unwrap());
         }
         out
+    }
+
+    /// A lone twist or taper under any profile, and a bend with a linear one, get jamnut's map
+    /// as their twin (checked equal when made, and here at other points); an eased bend and a
+    /// chain get none.
+    #[test]
+    fn lone_steps_get_their_twin() {
+        let k = Kernel::new(&solidcore::kernel::KernelOptions::default());
+        let (min, max) = ([-10.0, -10.0, 0.0], [10.0, 10.0, 40.0]);
+        let one = |kind: &str, a: usize, v: f64, p: Profile| ProcMap::new(min, max, p, &[(kind.to_string(), a, v)]).unwrap();
+        for (s, e, pos) in [(0.0, 0.0, 0.5), (1.0, 1.0, 0.5), (-1.0, 0.6, 0.0), (0.7, -0.4, 0.3)] {
+            let p = Profile::from_sliders(s, e, pos);
+            for m in [one("twist", 2, 90.0, p), one("twist", 0, -45.0, p), one("taper", 2, 0.5, p), one("taper", 1, -0.3, p)] {
+                let twin = m.twin.as_ref().unwrap_or_else(|| panic!("no twin for {:?} {s} {e} {pos}", m.ops));
+                twin.with(|t| {
+                    for i in 0..50 {
+                        let f = [(i * 7 % 11) as f64 / 10.0, (i * 3 % 7) as f64 / 6.0, (i * 5 % 13) as f64 / 12.0];
+                        let q: [f64; 3] = std::array::from_fn(|a| min[a] + f[a] * (max[a] - min[a]));
+                        let (w, g) = (m.eval(q), t.map_point(&k, Point3::new(q[0], q[1], q[2])).unwrap());
+                        assert!((w[0] - g.x).abs() + (w[1] - g.y).abs() + (w[2] - g.z).abs() < 1e-9, "{:?} at {q:?}", m.ops);
+                    }
+                });
+            }
+            let bend = one("bend", 1, 60.0, p);
+            assert_eq!(bend.twin.is_some(), p.linear(), "bend twin with profile {s} {e}");
+        }
+        let lin = Profile::from_sliders(0.0, 0.0, 0.5);
+        assert!(one("bend", 0, -75.0, lin).twin.is_some());
+        let chain = ProcMap::new(min, max, lin, &[("twist".into(), 2, 30.0), ("taper".into(), 2, 0.3)]).unwrap();
+        assert!(chain.twin.is_none());
+        assert_eq!(chain.slice_axis(), Some(2));
+        let bent = ProcMap::new(min, max, lin, &[("twist".into(), 2, 30.0), ("bend".into(), 1, 40.0)]).unwrap();
+        assert_eq!(bent.slice_axis(), Some(2));
+        let crossed = ProcMap::new(min, max, lin, &[("bend".into(), 1, 40.0), ("twist".into(), 2, 30.0)]).unwrap();
+        assert_eq!(crossed.slice_axis(), None);
     }
 
     /// Every enclosure holds the float map and its finite-difference derivatives at points of
