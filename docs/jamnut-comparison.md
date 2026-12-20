@@ -151,7 +151,7 @@ Volumes match the runs on our kernel. So in a merged kernel:
 ## Trial merge
 
 jamnut's solidcore changes merged into ours, on branch `trial/jamnut-merge` of
-`vendor/solidcore` (commits 50c92f7, 474d992; not merged into `lattice-deform`, and not used by
+`vendor/solidcore` (commits 50c92f7, 474d992, and the fallback fix after it; not merged into `lattice-deform`, and not used by
 the testbed). The merge is file by file: their base has the same deform files as upstream.
 
 **Merged as is:** `bend_map.rs`, `twist_map.rs`, `law.rs`, `straight.rs`, the ops `bend` and
@@ -189,6 +189,13 @@ through). `deform.rs` keeps both sides' new `SpaceMap` methods (`as_sync`, and t
    `tol`) now runs per span in our surface and curve fits (`SC_DEFORM_SAMPLED=0` turns it off).
    Proving fits that sit just under `tol` was most of the time; the tighter fits also pass their
    tests that expect a near-exact volume.
+6. With the third-order bound in use, a cell across a knot line where the source is less smooth
+   than third order needs (the variable fillet's net at u = 0) got an unbounded third-order bound
+   and no fallback, and the first-order bound was being skipped. Such cells now fall back to the
+   second-order bound, and the first-order one is still tried where the higher-order one fails.
+   This was what refused jamnut's fillet bend at 1e-3.
+7. Choosing a map piece for a procedural blend face now goes through its net, as the fit
+   certificate does.
 
 **Tests:** solidcore-deform 35 passed (2 ignored); solidcore-ops bend, twist, deform and morph
 tests 16 passed; lattice-deform 15 passed (2 ignored), built against the merge.
@@ -201,47 +208,47 @@ jamnut's kernel has no blend support, hence its fillet refusals.
 
 | Body | Case | Lattice, ours | Lattice, merged | Our exact, ours | Our exact, merged | jamnut exact, his | jamnut exact, merged |
 |---|---|---|---|---|---|---|---|
-| block | twist90 | 147 ms · 14543.91 · 4.33e-3 | 167 ms · 14543.91 · 1.65e-5 | 111 ms · 16000.11 · 4.61e-3 | 75 ms · 16000.11 · 1.00e-5 | 92 ms · 16000.11 · 1.00e-5 | 92 ms · 16000.11 · 1.00e-5 |
-| block | twist90 eased | 151 ms · 14042.64 · 4.69e-3 | 166 ms · 14042.64 · 1.10e-5 | 427 ms · 15999.82 · 4.28e-3 | 171 ms · 15999.99 · 1.87e-5 | 179 ms · 15999.82 · 1.00e-5 | 186 ms · 15999.82 · 1.00e-5 |
-| block | bend90 | 154 ms · 14542.27 · 4.67e-3 | 163 ms · 14542.27 · 1.81e-5 | 83 ms · 16000.11 · 2.88e-3 | 101 ms · 15999.98 · 2.46e-3 | 58 ms · 16000.00 · 1.00e-5 | 58 ms · 16000.00 · 1.00e-5 |
-| cylinder | twist90 | 2227 ms · 11422.74 · 3.55e-3 | 1656 ms · 11422.74 · 3.59e-4 | 1242 ms · 12566.44 · 3.56e-3 | 604 ms · 12566.44 · 3.60e-4 | 1337 ms · 12566.37 · 1.63e-4 | 343 ms · 12566.44 · 1.00e-5 |
-| cylinder | twist90 eased | 2876 ms · 11029.05 · 4.52e-3 | 1651 ms · 11029.05 · 3.60e-4 | 2595 ms · 12566.21 · 3.56e-3 | 1977 ms · 12566.34 · 3.60e-4 | 904 ms · 12566.36 · 1.00e-5 | 695 ms · 12566.34 · 1.00e-5 |
-| cylinder | bend90 | 2072 ms · 11421.45 · 4.67e-3 | 1663 ms · 11421.45 · 3.59e-4 | 1686 ms · 12566.35 · 3.56e-3 | 1100 ms · 12566.35 · 3.60e-4 | 122 ms · 12566.37 · 1.00e-5 | 125 ms · 12566.37 · 1.00e-5 |
-| sphere | twist90 | 4956 ms · 3640.53 · 4.54e-3 | 2515 ms · 3640.53 · 1.00e-5 | 3220 ms · 4188.77 · 4.69e-3 | 1778 ms · 4188.77 · 1.00e-5 | 412 ms · 4188.79 · 1.00e-5 | 506 ms · 4188.77 · 1.00e-5 |
-| sphere | twist90 eased | 4522 ms · 3362.51 · 4.68e-3 | 2532 ms · 3362.51 · 1.01e-5 | 3526 ms · 4188.76 · 4.72e-3 | 1741 ms · 4188.79 · 1.00e-5 | 816 ms · 4188.79 · 1.00e-5 | 677 ms · 4188.79 · 1.00e-5 |
-| sphere | bend90 | 4719 ms · 3708.02 · 3.90e-3 | 2538 ms · 3708.02 · 1.94e-5 | 3432 ms · 4188.76 · 3.92e-3 | 1488 ms · 4188.79 · 2.04e-5 | 712 ms · 4188.79 · 1.00e-5 | 437 ms · 4188.79 · 1.00e-5 |
-| block+varfillet | twist90 | 423 ms · 14442.43 · 4.72e-3 | 304 ms · 14442.43 · 1.62e-3 | 306 ms · 15888.73 · 4.72e-3 | 278 ms · 15888.72 · 1.62e-3 | refused (surface fit), 168 ms | refused (sample budget), 7149 ms |
-| block+varfillet | twist90 eased | 772 ms · 13944.48 · 4.71e-3 | 586 ms · 13944.48 · 1.53e-4 | 993 ms · 15888.44 · 4.28e-3 | 338 ms · 15888.61 · 1.44e-3 | refused (surface fit), 192 ms | 551 ms · 15888.45 · 1.36e-4 |
-| block+varfillet | bend90 | 337 ms · 14477.22 · 4.71e-3 | 257 ms · 14477.22 · 1.62e-3 | 420 ms · 15928.66 · 3.78e-3 | 238 ms · 15928.52 · 2.46e-3 | refused (surface fit), 38 ms | 8773 ms · 15928.54 · 6.40e-4 |
-| cyl+round | twist90 | 1989 ms · 11311.29 · 4.72e-3 | 1733 ms · 11311.29 · 3.59e-4 | 1398 ms · 12453.19 · 4.72e-3 | 1231 ms · 12453.19 · 6.91e-4 | 2417 ms · 12453.15 · 1.11e-4 | 1463 ms · 12453.19 · 2.59e-4 |
-| cyl+round | twist90 eased | 2820 ms · 10916.52 · 4.72e-3 | 1680 ms · 10916.52 · 3.59e-4 | 2393 ms · 12453.05 · 4.72e-3 | 1354 ms · 12453.14 · 3.60e-4 | 3149 ms · 12453.07 · 2.84e-5 | 1673 ms · 12453.14 · 1.95e-5 |
-| cyl+round | bend90 | 3446 ms · 11311.78 · 4.72e-3 | 1690 ms · 11311.77 · 3.59e-4 | 2731 ms · 12453.13 · 4.72e-3 | 1178 ms · 12453.12 · 3.60e-4 | 729 ms · 12453.15 · 1.00e-5 | 435 ms · 12453.15 · 1.00e-5 |
-| block-hole | twist90 | 1099 ms · 12716.29 · 4.69e-3 | 550 ms · 12716.27 · 1.43e-4 | 1028 ms · 13989.50 · 4.71e-3 | 640 ms · 13989.49 · 1.44e-4 | 1188 ms · 13989.46 · 1.05e-4 | 321 ms · 13989.48 · 1.47e-4 |
-| block-hole | twist90 eased | 1107 ms · 12278.01 · 4.72e-3 | 1615 ms · 12278.00 · 1.42e-4 | 3520 ms · 13989.20 · 4.71e-3 | 1132 ms · 13989.38 · 3.18e-4 | 1642 ms · 13989.22 · 3.42e-5 | 530 ms · 13989.22 · 4.10e-4 |
-| block-hole | bend90 | 1273 ms · 12714.87 · 4.72e-3 | 1609 ms · 12714.84 · 1.44e-4 | 2568 ms · 13989.49 · 4.71e-3 | 1044 ms · 13989.36 · 2.46e-3 | 164 ms · 13989.38 · 1.00e-5 | 157 ms · 13989.38 · 1.00e-5 |
+| block | twist90 | 147 ms · 14543.91 · 4.33e-3 | 157 ms · 14543.91 · 1.65e-5 | 111 ms · 16000.11 · 4.61e-3 | 73 ms · 16000.11 · 1.00e-5 | 92 ms · 16000.11 · 1.00e-5 | 92 ms · 16000.11 · 1.00e-5 |
+| block | twist90 eased | 151 ms · 14042.64 · 4.69e-3 | 163 ms · 14042.64 · 1.10e-5 | 427 ms · 15999.82 · 4.28e-3 | 166 ms · 15999.99 · 1.87e-5 | 179 ms · 15999.82 · 1.00e-5 | 180 ms · 15999.82 · 1.00e-5 |
+| block | bend90 | 154 ms · 14542.27 · 4.67e-3 | 160 ms · 14542.27 · 1.81e-5 | 83 ms · 16000.11 · 2.88e-3 | 99 ms · 15999.98 · 2.46e-3 | 58 ms · 16000.00 · 1.00e-5 | 57 ms · 16000.00 · 1.00e-5 |
+| cylinder | twist90 | 2227 ms · 11422.74 · 3.55e-3 | 1642 ms · 11422.74 · 3.59e-4 | 1242 ms · 12566.44 · 3.56e-3 | 599 ms · 12566.44 · 3.60e-4 | 1337 ms · 12566.37 · 1.63e-4 | 341 ms · 12566.44 · 1.00e-5 |
+| cylinder | twist90 eased | 2876 ms · 11029.05 · 4.52e-3 | 1619 ms · 11029.05 · 3.60e-4 | 2595 ms · 12566.21 · 3.56e-3 | 1927 ms · 12566.34 · 3.60e-4 | 904 ms · 12566.36 · 1.00e-5 | 677 ms · 12566.34 · 1.00e-5 |
+| cylinder | bend90 | 2072 ms · 11421.45 · 4.67e-3 | 1598 ms · 11421.45 · 3.59e-4 | 1686 ms · 12566.35 · 3.56e-3 | 1066 ms · 12566.35 · 3.60e-4 | 122 ms · 12566.37 · 1.00e-5 | 118 ms · 12566.37 · 1.00e-5 |
+| sphere | twist90 | 4956 ms · 3640.53 · 4.54e-3 | 2420 ms · 3640.53 · 1.00e-5 | 3220 ms · 4188.77 · 4.69e-3 | 1677 ms · 4188.77 · 1.00e-5 | 412 ms · 4188.79 · 1.00e-5 | 478 ms · 4188.77 · 1.00e-5 |
+| sphere | twist90 eased | 4522 ms · 3362.51 · 4.68e-3 | 2398 ms · 3362.51 · 1.01e-5 | 3526 ms · 4188.76 · 4.72e-3 | 1672 ms · 4188.79 · 1.00e-5 | 816 ms · 4188.79 · 1.00e-5 | 634 ms · 4188.79 · 1.00e-5 |
+| sphere | bend90 | 4719 ms · 3708.02 · 3.90e-3 | 2408 ms · 3708.02 · 1.94e-5 | 3432 ms · 4188.76 · 3.92e-3 | 1434 ms · 4188.79 · 2.04e-5 | 712 ms · 4188.79 · 1.00e-5 | 411 ms · 4188.79 · 1.00e-5 |
+| block+varfillet | twist90 | 423 ms · 14442.43 · 4.72e-3 | 292 ms · 14442.43 · 1.62e-3 | 306 ms · 15888.73 · 4.72e-3 | 269 ms · 15888.72 · 1.62e-3 | refused (surface fit), 168 ms | refused (sample budget), 6996 ms |
+| block+varfillet | twist90 eased | 772 ms · 13944.48 · 4.71e-3 | 570 ms · 13944.48 · 1.53e-4 | 993 ms · 15888.44 · 4.28e-3 | 331 ms · 15888.61 · 1.44e-3 | refused (surface fit), 192 ms | 545 ms · 15888.45 · 1.36e-4 |
+| block+varfillet | bend90 | 337 ms · 14477.22 · 4.71e-3 | 251 ms · 14477.22 · 1.62e-3 | 420 ms · 15928.66 · 3.78e-3 | 224 ms · 15928.52 · 2.46e-3 | refused (surface fit), 38 ms | 285 ms · 15928.54 · 6.41e-4 |
+| cyl+round | twist90 | 1989 ms · 11311.29 · 4.72e-3 | 1700 ms · 11311.29 · 3.59e-4 | 1398 ms · 12453.19 · 4.72e-3 | 1209 ms · 12453.19 · 6.91e-4 | 2417 ms · 12453.15 · 1.11e-4 | 1437 ms · 12453.19 · 2.59e-4 |
+| cyl+round | twist90 eased | 2820 ms · 10916.52 · 4.72e-3 | 1644 ms · 10916.52 · 3.59e-4 | 2393 ms · 12453.05 · 4.72e-3 | 1328 ms · 12453.14 · 3.60e-4 | 3149 ms · 12453.07 · 2.84e-5 | 1656 ms · 12453.14 · 1.95e-5 |
+| cyl+round | bend90 | 3446 ms · 11311.78 · 4.72e-3 | 1671 ms · 11311.77 · 3.59e-4 | 2731 ms · 12453.13 · 4.72e-3 | 1150 ms · 12453.12 · 3.60e-4 | 729 ms · 12453.15 · 1.00e-5 | 429 ms · 12453.15 · 1.00e-5 |
+| block-hole | twist90 | 1099 ms · 12716.29 · 4.69e-3 | 537 ms · 12716.27 · 1.43e-4 | 1028 ms · 13989.50 · 4.71e-3 | 614 ms · 13989.49 · 1.44e-4 | 1188 ms · 13989.46 · 1.05e-4 | 314 ms · 13989.48 · 1.47e-4 |
+| block-hole | twist90 eased | 1107 ms · 12278.01 · 4.72e-3 | 1592 ms · 12278.00 · 1.42e-4 | 3520 ms · 13989.20 · 4.71e-3 | 1098 ms · 13989.38 · 3.18e-4 | 1642 ms · 13989.22 · 3.42e-5 | 524 ms · 13989.22 · 4.10e-4 |
+| block-hole | bend90 | 1273 ms · 12714.87 · 4.72e-3 | 1604 ms · 12714.84 · 1.44e-4 | 2568 ms · 13989.49 · 4.71e-3 | 1024 ms · 13989.36 · 2.46e-3 | 164 ms · 13989.38 · 1.00e-5 | 160 ms · 13989.38 · 1.00e-5 |
 
 #### Tolerance 1e-3 mm
 
 | Body | Case | Lattice, ours | Lattice, merged | Our exact, ours | Our exact, merged | jamnut exact, his | jamnut exact, merged |
 |---|---|---|---|---|---|---|---|
-| block | twist90 | 798 ms · 14543.91 · 1.04e-3 | 522 ms · 14543.91 · 1.65e-5 | 778 ms · 16000.00 · 2.82e-4 | 365 ms · 16000.00 · 1.00e-5 | 123 ms · 16000.00 · 1.00e-5 | 120 ms · 16000.00 · 1.00e-5 |
-| block | twist90 eased | 756 ms · 14042.64 · 1.05e-3 | 538 ms · 14042.64 · 1.10e-5 | 1650 ms · 15999.99 · 1.05e-3 | 723 ms · 16000.00 · 2.00e-5 | 237 ms · 15999.99 · 1.00e-5 | 242 ms · 15999.99 · 1.00e-5 |
-| block | bend90 | 689 ms · 14542.27 · 1.04e-3 | 532 ms · 14542.27 · 1.81e-5 | 582 ms · 16000.00 · 7.07e-4 | 203 ms · 16000.00 · 6.90e-5 | 53 ms · 16000.00 · 1.00e-5 | 54 ms · 16000.00 · 1.00e-5 |
-| cylinder | twist90 | 10314 ms · 11422.74 · 8.83e-4 | 3235 ms · 11422.76 · 3.37e-5 | 12574 ms · 12566.37 · 9.44e-4 | 2190 ms · 12566.37 · 3.39e-5 | 1387 ms · 12566.37 · 1.00e-5 | 851 ms · 12566.37 · 1.00e-5 |
-| cylinder | twist90 eased | 12275 ms · 11029.05 · 1.04e-3 | 12181 ms · 11029.07 · 3.38e-5 | 18011 ms · 12566.36 · 9.44e-4 | 4448 ms · 12566.36 · 3.39e-5 | 1627 ms · 12566.36 · 1.00e-5 | 1275 ms · 12566.36 · 1.00e-5 |
-| cylinder | bend90 | 7513 ms · 11421.45 · 1.04e-3 | 9698 ms · 11421.47 · 3.39e-5 | 9202 ms · 12566.37 · 9.44e-4 | 4071 ms · 12566.37 · 3.39e-5 | 119 ms · 12566.37 · 1.00e-5 | 123 ms · 12566.37 · 1.00e-5 |
-| sphere | twist90 | 22915 ms · 3640.55 · 1.04e-3 | 9618 ms · 3640.55 · 1.00e-5 | 16119 ms · 4188.79 · 1.05e-3 | 6781 ms · 4188.79 · 1.00e-5 | 951 ms · 4188.79 · 1.00e-5 | 1629 ms · 4188.79 · 1.00e-5 |
-| sphere | twist90 eased | 20653 ms · 3362.53 · 1.05e-3 | 9544 ms · 3362.53 · 1.00e-5 | 15625 ms · 4188.79 · 1.05e-3 | 6784 ms · 4188.79 · 1.00e-5 | 1278 ms · 4188.79 · 1.00e-5 | 1708 ms · 4188.79 · 1.00e-5 |
-| sphere | bend90 | 22251 ms · 3708.04 · 7.61e-4 | 9621 ms · 3708.04 · 2.02e-5 | 14789 ms · 4188.79 · 7.70e-4 | 6465 ms · 4188.79 · 2.04e-5 | 890 ms · 4188.79 · 1.00e-5 | 1525 ms · 4188.79 · 1.00e-5 |
-| block+varfillet | twist90 | 2832 ms · 14442.43 · 1.05e-3 | 1461 ms · 14442.43 · 1.36e-4 | 2355 ms · 15888.61 · 1.03e-3 | 1515 ms · 15888.61 · 1.36e-4 | refused (surface fit), 183 ms | refused (sample budget), 13649 ms |
-| block+varfillet | twist90 eased | 4374 ms · 13944.48 · 1.05e-3 | 2363 ms · 13944.48 · 1.53e-4 | 13944 ms · 15888.61 · 1.05e-3 | 3365 ms · 15888.61 · 2.45e-4 | refused (surface fit), 273 ms | 3811 ms · 15888.61 · 6.42e-5 |
-| block+varfillet | bend90 | 1870 ms · 14477.22 · 1.05e-3 | 942 ms · 14477.22 · 1.34e-4 | 1808 ms · 15928.55 · 9.46e-4 | 1047 ms · 15928.54 · 9.46e-5 | refused (surface fit), 121 ms | refused (sample budget), 21339 ms |
-| cyl+round | twist90 | 14804 ms · 11311.28 · 1.05e-3 | 6442 ms · 11311.30 · 8.36e-5 | 10470 ms · 12453.13 · 1.05e-3 | 4587 ms · 12453.15 · 8.32e-5 | 2245 ms · 12453.15 · 1.00e-5 | 2713 ms · 12453.15 · 2.28e-5 |
-| cyl+round | twist90 eased | 14844 ms · 10916.54 · 1.05e-3 | 6556 ms · 10916.55 · 8.39e-5 | 10026 ms · 12453.14 · 1.05e-3 | 4471 ms · 12453.14 · 8.31e-5 | 3124 ms · 12453.14 · 1.00e-5 | 3229 ms · 12453.14 · 1.95e-5 |
-| cyl+round | bend90 | 13650 ms · 11311.79 · 1.01e-3 | 6496 ms · 11311.79 · 7.91e-5 | 9101 ms · 12453.14 · 1.05e-3 | 4432 ms · 12453.15 · 7.55e-5 | 606 ms · 12453.15 · 1.00e-5 | 1156 ms · 12453.15 · 1.00e-5 |
-| block-hole | twist90 | 2904 ms · 12716.27 · 1.04e-3 | 3230 ms · 12716.27 · 2.10e-5 | 4831 ms · 13989.39 · 1.05e-3 | 2186 ms · 13989.38 · 2.67e-5 | 828 ms · 13989.38 · 1.00e-5 | 461 ms · 13989.38 · 1.35e-5 |
-| block-hole | twist90 eased | 7085 ms · 12278.00 · 1.05e-3 | 12131 ms · 12277.99 · 2.10e-5 | 11473 ms · 13989.37 · 1.05e-3 | 4072 ms · 13989.38 · 7.44e-5 | 1027 ms · 13989.37 · 1.00e-5 | 1382 ms · 13989.37 · 2.33e-5 |
-| block-hole | bend90 | 6986 ms · 12714.84 · 1.04e-3 | 12264 ms · 12714.84 · 2.09e-5 | 4551 ms · 13989.39 · 1.05e-3 | 4075 ms · 13989.38 · 6.90e-5 | 156 ms · 13989.38 · 1.00e-5 | 154 ms · 13989.38 · 1.00e-5 |
+| block | twist90 | 798 ms · 14543.91 · 1.04e-3 | 515 ms · 14543.91 · 1.65e-5 | 778 ms · 16000.00 · 2.82e-4 | 353 ms · 16000.00 · 1.00e-5 | 123 ms · 16000.00 · 1.00e-5 | 119 ms · 16000.00 · 1.00e-5 |
+| block | twist90 eased | 756 ms · 14042.64 · 1.05e-3 | 532 ms · 14042.64 · 1.10e-5 | 1650 ms · 15999.99 · 1.05e-3 | 707 ms · 16000.00 · 2.00e-5 | 237 ms · 15999.99 · 1.00e-5 | 236 ms · 15999.99 · 1.00e-5 |
+| block | bend90 | 689 ms · 14542.27 · 1.04e-3 | 524 ms · 14542.27 · 1.81e-5 | 582 ms · 16000.00 · 7.07e-4 | 199 ms · 16000.00 · 6.90e-5 | 53 ms · 16000.00 · 1.00e-5 | 54 ms · 16000.00 · 1.00e-5 |
+| cylinder | twist90 | 10314 ms · 11422.74 · 8.83e-4 | 3174 ms · 11422.76 · 3.37e-5 | 12574 ms · 12566.37 · 9.44e-4 | 2159 ms · 12566.37 · 3.39e-5 | 1387 ms · 12566.37 · 1.00e-5 | 820 ms · 12566.37 · 1.00e-5 |
+| cylinder | twist90 eased | 12275 ms · 11029.05 · 1.04e-3 | 12029 ms · 11029.07 · 3.38e-5 | 18011 ms · 12566.36 · 9.44e-4 | 4364 ms · 12566.36 · 3.39e-5 | 1627 ms · 12566.36 · 1.00e-5 | 1252 ms · 12566.36 · 1.00e-5 |
+| cylinder | bend90 | 7513 ms · 11421.45 · 1.04e-3 | 9482 ms · 11421.47 · 3.39e-5 | 9202 ms · 12566.37 · 9.44e-4 | 3974 ms · 12566.37 · 3.39e-5 | 119 ms · 12566.37 · 1.00e-5 | 118 ms · 12566.37 · 1.00e-5 |
+| sphere | twist90 | 22915 ms · 3640.55 · 1.04e-3 | 9492 ms · 3640.55 · 1.00e-5 | 16119 ms · 4188.79 · 1.05e-3 | 6617 ms · 4188.79 · 1.00e-5 | 951 ms · 4188.79 · 1.00e-5 | 1608 ms · 4188.79 · 1.00e-5 |
+| sphere | twist90 eased | 20653 ms · 3362.53 · 1.05e-3 | 9409 ms · 3362.53 · 1.00e-5 | 15625 ms · 4188.79 · 1.05e-3 | 6701 ms · 4188.79 · 1.00e-5 | 1278 ms · 4188.79 · 1.00e-5 | 1698 ms · 4188.79 · 1.00e-5 |
+| sphere | bend90 | 22251 ms · 3708.04 · 7.61e-4 | 9498 ms · 3708.04 · 2.02e-5 | 14789 ms · 4188.79 · 7.70e-4 | 6353 ms · 4188.79 · 2.04e-5 | 890 ms · 4188.79 · 1.00e-5 | 1486 ms · 4188.79 · 1.00e-5 |
+| block+varfillet | twist90 | 2832 ms · 14442.43 · 1.05e-3 | 1423 ms · 14442.43 · 1.36e-4 | 2355 ms · 15888.61 · 1.03e-3 | 1505 ms · 15888.61 · 1.36e-4 | refused (surface fit), 183 ms | refused (sample budget), 13534 ms |
+| block+varfillet | twist90 eased | 4374 ms · 13944.48 · 1.05e-3 | 2343 ms · 13944.48 · 1.53e-4 | 13944 ms · 15888.61 · 1.05e-3 | 3317 ms · 15888.61 · 2.45e-4 | refused (surface fit), 273 ms | 3794 ms · 15888.61 · 6.42e-5 |
+| block+varfillet | bend90 | 1870 ms · 14477.22 · 1.05e-3 | 929 ms · 14477.22 · 1.34e-4 | 1808 ms · 15928.55 · 9.46e-4 | 1035 ms · 15928.54 · 9.46e-5 | refused (surface fit), 121 ms | 403 ms · 15928.54 · 1.00e-5 |
+| cyl+round | twist90 | 14804 ms · 11311.28 · 1.05e-3 | 6379 ms · 11311.30 · 8.36e-5 | 10470 ms · 12453.13 · 1.05e-3 | 4496 ms · 12453.15 · 8.32e-5 | 2245 ms · 12453.15 · 1.00e-5 | 2616 ms · 12453.15 · 2.28e-5 |
+| cyl+round | twist90 eased | 14844 ms · 10916.54 · 1.05e-3 | 6481 ms · 10916.55 · 8.39e-5 | 10026 ms · 12453.14 · 1.05e-3 | 4443 ms · 12453.14 · 8.31e-5 | 3124 ms · 12453.14 · 1.00e-5 | 3179 ms · 12453.14 · 1.95e-5 |
+| cyl+round | bend90 | 13650 ms · 11311.79 · 1.01e-3 | 6432 ms · 11311.79 · 7.91e-5 | 9101 ms · 12453.14 · 1.05e-3 | 4365 ms · 12453.15 · 7.55e-5 | 606 ms · 12453.15 · 1.00e-5 | 1138 ms · 12453.15 · 1.00e-5 |
+| block-hole | twist90 | 2904 ms · 12716.27 · 1.04e-3 | 3170 ms · 12716.27 · 2.10e-5 | 4831 ms · 13989.39 · 1.05e-3 | 2144 ms · 13989.38 · 2.67e-5 | 828 ms · 13989.38 · 1.00e-5 | 456 ms · 13989.38 · 1.35e-5 |
+| block-hole | twist90 eased | 7085 ms · 12278.00 · 1.05e-3 | 12026 ms · 12277.99 · 2.10e-5 | 11473 ms · 13989.37 · 1.05e-3 | 3989 ms · 13989.38 · 7.44e-5 | 1027 ms · 13989.37 · 1.00e-5 | 1375 ms · 13989.37 · 2.33e-5 |
+| block-hole | bend90 | 6986 ms · 12714.84 · 1.04e-3 | 12152 ms · 12714.84 · 2.09e-5 | 4551 ms · 13989.39 · 1.05e-3 | 4031 ms · 13989.38 · 6.90e-5 | 156 ms · 13989.38 · 1.00e-5 | 152 ms · 13989.38 · 1.00e-5 |
 
 **What it shows:**
 - **The lattice runs as well on the merge, mostly better.** All 36 cases certify, volumes are
@@ -254,7 +261,11 @@ jamnut's kernel has no blend support, hence its fillet refusals.
 - **Our exact map gains most:** every case certifies and is faster than on our kernel, often
   2–5× (cylinder twist at 1e-3: 2.2 s against 12.6 s), with edges near 1e-5 to 1e-4.
 - **jamnut's exact map keeps its speed and output** (planes, cones and cylinders kept, edges at
-  1e-5) and certifies everything it did on his kernel, plus the eased twist of the
-  variable-fillet block. Still refused: the fillet's plain twist at both tolerances and its bend
-  at 1e-3, "sample budget". On his kernel with only our blend support added, that bend certified
-  (652 ms), so this one is a merge regression. Not yet diagnosed.
+  1e-5) and certifies everything it did on his kernel, plus the variable-fillet block's eased
+  twist and bend (bend at 1e-3: 440 ms). Still refused: the fillet's plain twist, at both
+  tolerances. That isn't caused by the merge. The face stays within z = 0 to 40, but its
+  trim box reaches z = -0.062 and 40.155 (its end trims are curved in parameter space). A piece
+  is chosen, and the fit made, over that box, where no smooth piece agrees with the plain
+  twist's kinks at its start and end planes. So the face gets the kinked map, and no grid fits it.
+  It would need the piece gap bounded over the trimmed face rather than its box. The eased twist
+  has no kink, so it isn't affected.
