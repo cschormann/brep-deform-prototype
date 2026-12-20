@@ -1043,7 +1043,7 @@
     const el = $('jam'), J = S.jam; el.innerHTML = '';
     const head = document.createElement('div');
     head.innerHTML = `<label class="row"><input type="checkbox" id="jamOn" ${J.on ? 'checked' : ''}> Run jamnut's operations</label>
-      <div class="hint">Instead of ours, the lattice and the bones. Applied top to bottom. Lengths in mm, from the axis origin.</div>`;
+      <div class="hint">Instead of ours, the lattice and the bones. Applied top to bottom. Lengths in mm, from the axis origin. The view draws each axis, its start and end, and the bend's neutral plane where they are on the undeformed body.</div>`;
     el.appendChild(head);
     head.querySelector('#jamOn').onchange = (e) => { J.on = e.target.checked; buildJamUI(); buildMapsUI(); changed(true); };
     const axSel = (v, opts = AXN.map((n, i) => [i, n])) => `<select>${opts.map(([i, n]) => `<option value="${i}" ${i === v ? 'selected' : ''}>${n}</option>`).join('')}</select>`;
@@ -1515,6 +1515,78 @@
     drawOverlay(C);
   }
 
+  // jamnut's operations in the view, in the body's own (undeformed) space: for a twist or taper
+  // its axis line (dashed), the axis origin, and the stretch it acts over, from start to end, with
+  // a ring at each end; for a bend the axis, the neutral plane, its line that stays put, and the
+  // radius between them.
+  const JAM_COL = { twist: '#d9822b', taper: '#8e44ad', bend: '#138d75' };
+  function drawJam() {
+    if (!jamActive()) return;
+    const b = S.box, ext = (i) => b.max[i] - b.min[i], diag = Math.hypot(ext(0), ext(1), ext(2));
+    const at = (o, d, t) => [o[0] + d[0] * t, o[1] + d[1] * t, o[2] + d[2] * t];
+    const path = (pts, col, w, dash = [], close = false) => {
+      const P = pts.map(project); if (P.some((q) => q[2] <= 0)) return;
+      octx.beginPath(); P.forEach((q, k) => (k ? octx.lineTo(q[0], q[1]) : octx.moveTo(q[0], q[1]))); if (close) octx.closePath();
+      octx.setLineDash(dash); octx.lineCap = 'round';
+      if (w > 2) { octx.strokeStyle = 'rgba(255,255,255,0.85)'; octx.lineWidth = w + 3; octx.stroke(); }
+      octx.strokeStyle = col; octx.lineWidth = w; octx.stroke(); octx.setLineDash([]);
+    };
+    const label = (p, text, col) => {
+      const q = project(p); if (q[2] <= 0) return;
+      octx.font = '600 11px -apple-system, sans-serif'; const w = octx.measureText(text).width;
+      octx.fillStyle = 'rgba(255,255,255,0.88)'; octx.fillRect(q[0] + 7, q[1] - 15, w + 8, 16);
+      octx.fillStyle = col; octx.fillText(text, q[0] + 11, q[1] - 3);
+    };
+    const mark = (p, col, r = 4) => {
+      const q = project(p); if (q[2] <= 0) return;
+      octx.beginPath(); octx.arc(q[0], q[1], r, 0, 2 * Math.PI); octx.fillStyle = '#fff'; octx.fill(); octx.lineWidth = 2; octx.strokeStyle = col; octx.stroke();
+    };
+    let ringScale = 1;
+    for (const k of JAM_KINDS) {
+      const o = S.jam.ops[k], col = JAM_COL[k];
+      if (!o.on) continue;
+      if (k === 'bend') {
+        if (o.axis === o.nn) continue;
+        const a = unitAx(o.axis), n = unitAx(o.nn), t = cross(n, a), foot = o.origin.slice(); foot[o.nn] = o.np;
+        const ta = [0, 1, 2].find((i) => i !== o.axis && i !== o.nn), half = (i) => ext(i) / 2 + 0.1 * diag;
+        const c = [0, 1, 2].map((i) => (b.min[i] + b.max[i]) / 2), pc = c.slice(); pc[o.nn] = o.np; // the plane's patch, centred on the box
+        const corner = (sa, st) => add(add(pc, scl(a, sa * half(o.axis))), scl(t, st * half(ta)));
+        const quad = [corner(-1, -1), corner(1, -1), corner(1, 1), corner(-1, 1)];
+        const Q = quad.map(project);
+        if (Q.every((q) => q[2] > 0)) {
+          octx.beginPath(); Q.forEach((q, i) => (i ? octx.lineTo(q[0], q[1]) : octx.moveTo(q[0], q[1]))); octx.closePath();
+          octx.fillStyle = 'rgba(19,141,117,0.08)'; octx.fill();
+        }
+        path(quad, col, 1.2, [5, 4], true);
+        label(quad[2], 'neutral plane', col);
+        // The line of the plane nearest the axis stays put.
+        const fl = (tt) => at(add(foot, scl(a, dot(a, sub(pc, foot)))), a, tt);
+        path([fl(-half(o.axis)), fl(half(o.axis))], col, 3);
+        label(fl(-half(o.axis)), 'stays put', col);
+        // The bend axis, and the radius from the fixed line to it.
+        const ax0 = add(o.origin, scl(a, dot(a, sub(pc, o.origin))));
+        path([at(ax0, a, -half(o.axis)), at(ax0, a, half(o.axis))], col, 2, [8, 5]);
+        path([fl(0), ax0], col, 1.2, [2, 3]);
+        mark(ax0, col);
+        label(at(ax0, a, half(o.axis)), `bend axis · R ${Math.abs(o.origin[o.nn] - o.np).toFixed(1)}`, col);
+        continue;
+      }
+      const a = o.axis, d = unitAx(a), O = o.origin, s0 = at(O, d, o.start), s1 = at(s0, d, o.length);
+      // The axis line, over the box and both ends with some to spare.
+      const lo = Math.min(b.min[a], O[a], s0[a], s1[a]) - 0.12 * diag, hi = Math.max(b.max[a], O[a], s0[a], s1[a]) + 0.12 * diag;
+      path([at(O, d, lo - O[a]), at(O, d, hi - O[a])], col, 1.3, [7, 5]);
+      mark(O, col, 3); label(O, 'origin', col);
+      path([s0, s1], col, 4);
+      // A ring at the start and at the end, round the box's slice.
+      const i = (a + 1) % 3, j = (a + 2) % 3, r = (0.5 * Math.hypot(ext(i), ext(j)) + 0.04 * diag) * ringScale, N = 64;
+      const ring = (c) => Array.from({ length: N }, (_, m) => { const th = 2 * Math.PI * m / N, q = c.slice(); q[i] += r * Math.cos(th); q[j] += r * Math.sin(th); return q; });
+      path(ring(s0), col, 2, [], true); path(ring(s1), col, 2, [6, 4], true);
+      const rim = (c) => { const q = c.slice(); q[i] += r; return q; };
+      label(rim(s0), `${k} start`, col);
+      label(rim(s1), `${k} end · ${+o.length.toFixed(2)} mm`, col);
+      ringScale *= 1.15;
+    }
+  }
   function drawOverlay(C) {
     octx.clearRect(0, 0, CSS.w, CSS.h);
     if (drag && drag.kind === 'box' && drag.moved) {
@@ -1560,6 +1632,7 @@
         });
       }
     }
+    drawJam();
     // Influenced points (weight as fill), selected points ringed.
     if (S.lattice && !jamActive()) for (let n = 0; n < nPts(); n++) {
       const w = weights[n]; if (!w) continue;
