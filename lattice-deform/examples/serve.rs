@@ -400,6 +400,7 @@ fn api_deform(req: &Value) -> Result<Value, String> {
 
     let t_all = Instant::now();
     let mut info_map = "lattice";
+    let mut info_split = 0usize;
     let mut stages: Vec<(&str, u64)> = Vec::new();
     let mut lap = Instant::now();
     let mut stage = |name: &'static str, stages: &mut Vec<(&str, u64)>| { stages.push((name, lap.elapsed().as_millis() as u64)); lap = Instant::now(); };
@@ -430,7 +431,31 @@ fn api_deform(req: &Value) -> Result<Value, String> {
                     .collect()
             })
             .unwrap_or_default();
-        let proc = ProcMap::new(box_min, box_max, prof, &ops).map_err(e)?;
+        // `frame`: the range (`lo`..`hi`) and the axis lines' point `c`; the body's box by default.
+        let fr = &exact["frame"];
+        let v3 = |key: &str, d: [f64; 3]| -> [f64; 3] {
+            match fr[key].as_array() {
+                Some(a) if a.len() == 3 => [0, 1, 2].map(|i| a[i].as_f64().unwrap_or(d[i])),
+                _ => d,
+            }
+        };
+        let centre = [0, 1, 2].map(|i| 0.5 * (box_min[i] + box_max[i]));
+        let proc = ProcMap::with_range((box_min, box_max), v3("lo", box_min), v3("hi", box_max), v3("c", centre), prof, &ops).map_err(e)?;
+        // Held past the ends, the map creases at the range's planes: split the faces there.
+        let (blo, bhi) = with_body(name, build, |b| b.bounds().map_err(e))?;
+        let size = (0..3).map(|a| bhi[a] - blo[a]).fold(1.0, f64::max);
+        let planes = proc.crease_planes(blo, bhi, 1e-6 * size);
+        let cut_src = if planes.is_empty() || proc.is_identity() {
+            None
+        } else if !proc.pieced() {
+            return Ok(json!({ "info": { "status": "refused", "map": "exact", "error": "this chain cannot be held past a shortened range: a later step's axis is moved by an earlier step (bend, then twist about the bend's spine); keep the range over the whole body for it" }, "mesh": Value::Null }));
+        } else {
+            let cut = split_at_planes(name, build, &planes, blo, bhi)?;
+            info_split = planes.len();
+            let copied = solidcore::topology::brep::p3::brep_copy(&mut k, &cut.kernel()).map_err(e)?;
+            Some(copied)
+        };
+        let src_exact = cut_src.as_ref().unwrap_or(&src);
         let size = lattice.bounds().iter().map(|b| b.1 - b.0).fold(0.0, f64::max);
         let identity_lattice = lattice.max_disp() <= 1e-9 * size;
         info_map = if proc.is_identity() { "lattice" } else if identity_lattice { "exact" } else { "exact, then lattice" };
@@ -440,7 +465,7 @@ fn api_deform(req: &Value) -> Result<Value, String> {
             let pad = |a: usize| ((box_max[a] - box_min[a]) * PAD).max(1e-3);
             let region: Box3 = std::array::from_fn(|a| (box_min[a] - pad(a), box_max[a] + pad(a)));
             let map = ExactThenLattice { proc, lattice: (!identity_lattice).then_some(lattice) };
-            exact_deform(&mut k, &src, &map, region, &opts).map(|b| (b, Route::Refit))
+            exact_deform(&mut k, src_exact, &map, region, &opts).map(|b| (b, Route::Refit))
         }
         .map(route_name)
         .map_err(e)
@@ -450,6 +475,9 @@ fn api_deform(req: &Value) -> Result<Value, String> {
     let ms = t.elapsed().as_millis() as u64;
     stage("deform", &mut stages);
     let mut info = json!({ "tolerance": tol, "ms": ms, "volumeBefore": round(vol0), "facesBefore": surface_kinds(&src), "map": info_map });
+    if info_split > 0 {
+        info["splitAt"] = json!(info_split);
+    }
     let mesh = match res {
         Err(x) => {
             info["status"] = json!("refused");
@@ -505,6 +533,34 @@ fn api_deform(req: &Value) -> Result<Value, String> {
     stage("mesh", &mut stages);
     eprintln!("deform {name} tol {tol:e} counts {nx}×{ny}×{nz}: {} in {ms} ms (request {} ms: {stages:?})", info["status"], t_all.elapsed().as_millis());
     Ok(json!({ "info": info, "mesh": mesh }))
+}
+
+/// The body `name` with its faces split by the planes `(axis, coordinate)` (each square to its
+/// axis), for a map that creases there.
+fn split_at_planes(name: &str, build: Builder, planes: &[(usize, f64)], lo: [f64; 3], hi: [f64; 3]) -> Result<Body, String> {
+    use solidcore_ops::split::{split_faces, Tool};
+    use solidcore_record::brep::Surface as RecordSurface;
+    let rec = with_body(name, build, |b| b.to_record().map(|(r, _)| r).map_err(e))?;
+    let (body, order) = Body::from_record(&rec, true).map_err(e)?;
+    let reach = (0..3).map(|a| (hi[a] - lo[a]).powi(2)).sum::<f64>().sqrt();
+    let half = 2.0 * reach + 1.0;
+    let unit = |a: usize| -> [f64; 3] { std::array::from_fn(|i| if i == a { 1.0 } else { 0.0 }) };
+    let tools: Vec<Tool> = planes
+        .iter()
+        .map(|&(a, z)| {
+            let mut origin: [f64; 3] = std::array::from_fn(|i| 0.5 * (lo[i] + hi[i]));
+            origin[a] = z;
+            Tool {
+                surface: RecordSurface::Plane { origin, u_axis: unit((a + 1) % 3), v_axis: unit((a + 2) % 3) },
+                domain: [[-half, half], [-half, half]],
+            }
+        })
+        .collect();
+    let faces: Vec<usize> = (0..rec.faces.len()).collect();
+    match split_faces(&body, &order, &faces, &tools).map_err(|x| format!("splitting at the range's ends: {}", e(x)))? {
+        Some((split, _)) => Ok(split),
+        None => Ok(body),
+    }
 }
 
 fn route_name((b, r): (Brep, Route)) -> (Brep, &'static str) {

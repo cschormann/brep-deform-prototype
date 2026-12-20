@@ -224,13 +224,16 @@
     // Shared by every programmed deformation: the profile's Start/End sliders (-1 steep, 0 linear,
     // 1 eases in) and the position (0 start … 1 end) of the section that stays put.
     profile: { start: 0, end: 0, pos: 0.5 },
+    // Shared too: the range they act over (t = 0 at lo, 1 at hi along each axis; held past the
+    // ends) and the point c their axis lines run through. The body's box by default.
+    frame: null, frameBox: '',
     // Exact: the programmed deformations as an exact map applied first (server: lattice-deform's
     // exact::ProcMap), the lattice second, spanning the box of the body as they deform it.
     exact: false, cmp: null,
     // jamnut's operations (buildJamUI): on, and each op's parameters (reset when the box changes).
     jam: { on: false, ops: null, box: '' },
     offsets: null, sel: new Set(), influence: 0, falloff: 'smooth', metric: 'steps', limit: 'none', gmode: 'move',
-    tol: 0.01, auto: true, lattice: true, edges: true, ghost: false, preview: false,
+    tol: 0.01, auto: true, lattice: true, edges: true, ghost: false, preview: false, axesShown: true,
     version: 0, result: null, resultVersion: -1, inFlight: null, pending: false,
   };
   let axes = null, rest = null, weights = null, preview = null, original = null, resultMesh = null;
@@ -280,14 +283,14 @@
   // How a deformation grows along its axis: f(t) on t = 0 (the cage's low end) … 1, a cubic with
   // f(0) = 0, f(1) = 1 and end slopes from the Start/End sliders: -1 → 3 (steep), 0 → 1 (linear),
   // 1 → 0 (eases in). Slopes in [0, 3] keep the cubic monotone, so it never doubles back. Past the
-  // ends (curl or bone moves can push points out of the cage) it carries on straight.
+  // range's ends it holds (0 before, 1 after), as jamnut's do: the server splits faces there.
   const slopeOf = (x) => (x < 0 ? 1 - 2 * x : 1 - x);
   function profile() {
     const P = S.profile, s0 = slopeOf(P.start), s1 = slopeOf(P.end);
     const linear = Math.abs(s0 - 1) < 1e-12 && Math.abs(s1 - 1) < 1e-12;
     const f = (t) => {
-      if (t <= 0) return s0 * t;
-      if (t >= 1) return 1 + s1 * (t - 1);
+      if (t <= 0) return 0;
+      if (t >= 1) return 1;
       const t2 = t * t, t3 = t2 * t;
       return (t3 - 2 * t2 + t) * s0 + (3 * t2 - 2 * t3) + (t3 - t2) * s1;
     };
@@ -295,8 +298,9 @@
     const pos = P.pos, fp = f(pos);
     return { f, linear, pos, g: (t) => f(t) - fp };
   }
+  function frameDefault() { const b = S.box; return { lo: b.min.slice(), hi: b.max.slice(), c: [0, 1, 2].map((i) => (b.min[i] + b.max[i]) / 2) }; }
   function applyMap(kind, p, a, v) { // a = spine axis, v = amount
-    const b = S.box, c = [0, 1, 2].map((i) => (b.min[i] + b.max[i]) / 2), pr = profile();
+    const F = S.frame || frameDefault(), b = { min: F.lo, max: F.hi }, c = F.c, pr = profile();
     const lo = b.min[a], L = b.max[a] - lo, t = (p[a] - lo) / L;
     const u = (a + 1) % 3, w = (a + 2) % 3; // the other two axes, right-handed with a
     const q = p.slice();
@@ -313,7 +317,9 @@
         // The tangent angle along the spine is φ(t) = θ·g(t), zero at the position, whose section
         // stays put; the spine is the integral of its tangent, each point offset along the normal.
         const th = v * Math.PI / 180; if (Math.abs(th) < 1e-9) return q;
-        const f = bendFrame(a), s = f.a, e = f.e, Ls = b.max[s] - b.min[s], ts = (p[s] - b.min[s]) / Ls;
+        const f = bendFrame(a), s = f.a, e = f.e, Ls = b.max[s] - b.min[s], ts0 = (p[s] - b.min[s]) / Ls;
+        // Past the range's ends the spine runs on straight along the end's tangent.
+        const ts = Math.min(1, Math.max(0, ts0)), run = (ts0 - ts) * Ls;
         const sp = b.min[s] + pr.pos * Ls, d = p[e] - c[e], phi = th * pr.g(ts);
         let xs, xe;
         if (pr.linear) { // closed form: a circular arc of radius Ls/θ
@@ -327,6 +333,7 @@
           }
           xs *= Ls * h / 3; xe *= Ls * h / 3;
         }
+        xs += run * Math.cos(phi); xe += run * Math.sin(phi);
         q[s] = sp + xs - d * Math.sin(phi); q[e] = c[e] + xe + d * Math.cos(phi); return q;
       }
       case 'twist': {
@@ -536,7 +543,7 @@
     computeExactQ(); cage = cageBox(); layAxes();
     if (!S.offsets || S.offsets.length !== nPts() * 3) S.offsets = new Float64Array(nPts() * 3);
     computeWeights(); if (preview) computePreviewWeights(); compareLattice();
-    procSig = JSON.stringify([[...S.maps].sort(), S.params, S.profile, S.exact]);
+    procSig = JSON.stringify([[...S.maps].sort(), S.params, S.profile, S.frame, S.exact]);
   }
   function rebuildLattice() {
     computeExactQ(); cage = cageBox(); layAxes();
@@ -1069,9 +1076,9 @@
     }
     return out;
   }
-  const jamKey = (h) => `jam:${h.op}:${h.what}`;
+  const jamKey = (h) => `jam:${h.op}:${h.A == null ? '' : h.A}:${h.what}`;
   function hitJam(m) { // a handle within 10 px (the nearest), else an axis line within 5 px
-    const H = jamHandles();
+    const H = [...jamHandles(), ...ourHandles()];
     let best = null, bd = 10;
     for (const h of H) { const q = project(h.p); if (q[2] <= 0) continue; const dd = Math.hypot(q[0] - m[0], q[1] - m[1]); if (dd < bd) { bd = dd; best = h; } }
     if (best) return best;
@@ -1080,6 +1087,13 @@
   }
   const r01 = (x) => Math.round(x * 10) / 10;
   function startJamDrag(h, m) {
+    if (h.op === 'ours') {
+      const b = S.box, L = 0.25 * Math.hypot(b.max[0] - b.min[0], b.max[1] - b.min[1], b.max[2] - b.min[2]);
+      const sp = project(h.p), sv = (v) => { const q = project(add(h.p, scl(v, L))); return [q[0] - sp[0], q[1] - sp[1]]; };
+      const d = { kind: 'jam', h, m0: m, f0: JSON.parse(JSON.stringify(S.frame)), pos0: S.profile.pos, L };
+      if (h.what === 'axis') { d.dims = [0, 1, 2].filter((i) => i !== h.A); d.e = d.dims.map((i) => sv(unitAx(i))); } else d.dir = sv(unitAx(h.A));
+      return d;
+    }
     const o = S.jam.ops[h.op], b = S.box, L = 0.25 * Math.hypot(b.max[0] - b.min[0], b.max[1] - b.min[1], b.max[2] - b.min[2]);
     const sp = project(h.p), sv = (v) => { const q = project(add(h.p, scl(v, L))); return [q[0] - sp[0], q[1] - sp[1]]; };
     const d = { kind: 'jam', h, m0: m, o0: JSON.parse(JSON.stringify(o)), L };
@@ -1089,6 +1103,7 @@
     return d;
   }
   function moveJam(d, m) {
+    if (d.h.op === 'ours') { moveOurs(d, m); return; }
     const o = S.jam.ops[d.h.op], o0 = d.o0, dm = [m[0] - d.m0[0], m[1] - d.m0[1]];
     let lbl;
     if (d.h.what === 'axis') {
@@ -1177,7 +1192,7 @@
   // ---------------- certification ----------------
   // `final`: the change is complete (slider released, drag ended) → certify if automatic.
   function changed(final) {
-    if (S.exact && JSON.stringify([[...S.maps].sort(), S.params, S.profile, S.exact]) !== procSig) recage();
+    if (S.exact && JSON.stringify([[...S.maps].sort(), S.params, S.profile, S.frame, S.exact]) !== procSig) recage();
     S.version++; previewDirty = true; dirty = true;
     if (final && S.auto) certify();
     status();
@@ -1190,7 +1205,7 @@
     try {
       const r = await fetch('/api/deform', { method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ body: body.name, tol: S.tol, counts: S.counts, knots: S.knots, points: Array.from(ctrl()),
-          ...(jamActive() ? { jamnut: { ops: jamOps() } } : S.exact ? { exact: { ops: procOps(), profile: S.profile }, latticeBox: { min: cage.min, max: cage.max } } : {}) }) });
+          ...(jamActive() ? { jamnut: { ops: jamOps() } } : S.exact ? { exact: { ops: procOps(), profile: S.profile, frame: S.frame }, latticeBox: { min: cage.min, max: cage.max } } : {}) }) });
       res = await r.json();
     } catch (err) { res = { error: String(err) }; }
     S.inFlight = null;
@@ -1311,6 +1326,15 @@
     const ex = grp.querySelector('#exactMap');
     ex.onchange = () => { S.exact = ex.checked; recage(); changed(true); };
     el.appendChild(grp);
+    // The range, shared too: dragged in the view.
+    const F = S.frame, rg = document.createElement('div'); rg.className = 'mapgrp' + (S.maps.size ? '' : ' off');
+    const full = F && JSON.stringify(F) === JSON.stringify(frameDefault());
+    const spans = F ? ourSpines().map((A) => `${AXN[A]} ${+F.lo[A].toFixed(1)}…${+F.hi[A].toFixed(1)}`).join(' · ') : '';
+    rg.innerHTML = `<div class="map prof"><span></span><span>Range</span><span class="hint">${full ? 'the whole body' : esc(spans || 'moved')}</span><span></span></div>
+      <div class="hint" style="margin-left:22px">Held past its ends. In the view: drag a square along the axis, the diamond (stays put), the circle or the dashed axis line across it.</div>
+      <div class="btns" style="margin-left:22px"><button id="resetRange" ${full ? 'disabled' : ''}>Reset range to the body</button></div>`;
+    rg.querySelector('#resetRange').onclick = () => { S.frame = frameDefault(); buildMapsUI(); changed(true); };
+    el.appendChild(rg);
   }
   // A profile slider's value as shown: its end slope (1 is linear).
   function fmtSlope(x) { const s = slopeOf(x); return Math.abs(s - 1) < 1e-9 ? 'linear' : `${s < 1 ? 'ease' : 'steep'} ${s.toFixed(2)}`; }
@@ -1450,6 +1474,7 @@
     preview = makeMesh(refineMesh(S.bodies[S.body].mesh, diag / 40), false);
     S.ghostMesh = makeMesh(S.bodies[S.body].mesh, true);
     S.result = null; resultMesh = null;
+    if (!S.frame || S.frameBox !== JSON.stringify(S.box)) { S.frame = frameDefault(); S.frameBox = JSON.stringify(S.box); }
     if (S.exact) recage(); else computePreviewWeights();
     if (!S.jam.ops || S.jam.box !== JSON.stringify(S.box)) { S.jam.ops = jamDefaults(); S.jam.box = JSON.stringify(S.box); }
     buildJamUI();
@@ -1481,11 +1506,11 @@
   $('tol').onchange = (e) => { S.tol = Number(e.target.value); changed(true); };
   $('auto').onchange = (e) => { S.auto = e.target.checked; if (S.auto && !current()) certify(); };
   $('certify').onclick = () => certify();
-  const boxes = { lattice: 'showLattice', edges: 'showEdges', ghost: 'showGhost', preview: 'showPreview' };
+  const boxes = { lattice: 'showLattice', edges: 'showEdges', ghost: 'showGhost', preview: 'showPreview', axesShown: 'showAxes' };
   for (const [k, id] of Object.entries(boxes)) { $(id).checked = S[k]; $(id).onchange = (e) => { S[k] = e.target.checked; status(); }; }
   window.addEventListener('keydown', (e) => {
     if (e.target.tagName === 'SELECT' || e.target.tagName === 'INPUT' && e.target.type !== 'checkbox' && e.target.type !== 'radio' && e.target.type !== 'range') return;
-    const k = e.key.toLowerCase(), flip = { l: 'lattice', e: 'edges', g: 'ghost', p: 'preview' }[k];
+    const k = e.key.toLowerCase(), flip = { l: 'lattice', e: 'edges', g: 'ghost', p: 'preview', a: 'axesShown' }[k];
     if (k === 'escape') { S.sel.clear(); S.joint = -1; S.guide = -1; buildGuidesUI(); computeWeights(); selInfo(); dirty = true; }
     else if ((k === 'delete' || k === 'backspace') && S.guide >= 0) { e.preventDefault(); removePivot(S.guide); buildGuidesUI(); changed(true); }
     else if (k === 'f') fit();
@@ -1588,13 +1613,90 @@
     drawOverlay(C);
   }
 
+  // ---------------- our range in the view ----------------
+  // The axes our programmed deformations act along (a bend's spine), each once: taper and twist
+  // along / about theirs, shear up Z.
+  function ourSpines() {
+    if (jamActive()) return [];
+    const out = new Set();
+    for (const [k, m] of Object.entries(MAPS)) {
+      if (!S.maps.has(k)) continue;
+      if (!m.axes) { if (S.params[k]) out.add(2); continue; }
+      for (let a = 0; a < 3; a++) if (S.params[k][a]) out.add(k === 'bend' ? bendFrame(a).a : a);
+    }
+    return [...out].sort();
+  }
+  const OUR_COL = '#2f6fde';
+  // Per spine: the start and end of the range (squares), the stays-put position (diamond, the
+  // shared profile position) and the axis line (circle at its low end, or the line itself).
+  function ourHandles() {
+    if (!S.axesShown) return [];
+    const F = S.frame, b = S.box, diag = Math.hypot(b.max[0] - b.min[0], b.max[1] - b.min[1], b.max[2] - b.min[2]), out = [];
+    for (const A of ourSpines()) {
+      const at = (x) => F.c.map((v, i) => (i === A ? x : v)), L = F.hi[A] - F.lo[A];
+      const lo = Math.min(b.min[A], F.lo[A]) - 0.12 * diag, hi = Math.max(b.max[A], F.hi[A]) + 0.12 * diag;
+      const line = [at(lo), at(hi)];
+      out.push({ op: 'ours', A, what: 'start', p: at(F.lo[A]), shape: 'square' }, { op: 'ours', A, what: 'end', p: at(F.hi[A]), shape: 'square' },
+        { op: 'ours', A, what: 'pos', p: at(F.lo[A] + S.profile.pos * L), shape: 'diamond' }, { op: 'ours', A, what: 'axis', p: at(lo), shape: 'circle', line });
+    }
+    return out;
+  }
+  function drawOurs() {
+    const H = ourHandles(); if (!H.length) return;
+    const F = S.frame, b = S.box, ext = (i) => b.max[i] - b.min[i], diag = Math.hypot(ext(0), ext(1), ext(2)), col = OUR_COL;
+    const path = (pts, w, dash = [], close = false) => {
+      const P = pts.map(project); if (P.some((q) => q[2] <= 0)) return;
+      octx.beginPath(); P.forEach((q, k) => (k ? octx.lineTo(q[0], q[1]) : octx.moveTo(q[0], q[1]))); if (close) octx.closePath();
+      octx.setLineDash(dash); octx.lineCap = 'round';
+      if (w > 2) { octx.strokeStyle = 'rgba(255,255,255,0.85)'; octx.lineWidth = w + 3; octx.stroke(); }
+      octx.strokeStyle = col; octx.lineWidth = w; octx.stroke(); octx.setLineDash([]);
+    };
+    const label = (p, text) => {
+      const q = project(p); if (q[2] <= 0) return;
+      octx.font = '600 11px -apple-system, sans-serif'; const w = octx.measureText(text).width;
+      octx.fillStyle = 'rgba(255,255,255,0.88)'; octx.fillRect(q[0] + 7, q[1] - 15, w + 8, 16);
+      octx.fillStyle = col; octx.fillText(text, q[0] + 11, q[1] - 3);
+    };
+    for (const A of ourSpines()) {
+      const hs = H.filter((h) => h.A === A), [st, en, ps, ax] = ['start', 'end', 'pos', 'axis'].map((w) => hs.find((h) => h.what === w));
+      path(ax.line, 1.3, [7, 5]); path([st.p, en.p], 4);
+      const i = (A + 1) % 3, j = (A + 2) % 3, r = 0.5 * Math.hypot(ext(i), ext(j)) + 0.04 * diag, N = 64;
+      const ring = (c) => Array.from({ length: N }, (_, m) => { const th = 2 * Math.PI * m / N, q = c.slice(); q[i] += r * Math.cos(th); q[j] += r * Math.sin(th); return q; });
+      path(ring(st.p), 2, [], true); path(ring(en.p), 2, [6, 4], true);
+      const rim = (c) => { const q = c.slice(); q[i] += r; return q; };
+      label(rim(st.p), `${AXN[A]} start`); label(rim(en.p), `${AXN[A]} end · ${+(F.hi[A] - F.lo[A]).toFixed(2)} mm`);
+      label(ps.p, 'stays put'); label(ax.p, 'axis');
+    }
+  }
+  function moveOurs(d, m) {
+    const F = S.frame, f0 = d.f0, dm = [m[0] - d.m0[0], m[1] - d.m0[1]], A = d.h.A;
+    if (d.h.what === 'axis') {
+      const [ei, ej] = d.e, det = ei[0] * ej[1] - ei[1] * ej[0];
+      if (Math.abs(det) < 1e-6) return;
+      const u = (dm[0] * ej[1] - dm[1] * ej[0]) / det, v = (ei[0] * dm[1] - ei[1] * dm[0]) / det;
+      F.c = f0.c.slice(); F.c[d.dims[0]] = r01(f0.c[d.dims[0]] + u * d.L); F.c[d.dims[1]] = r01(f0.c[d.dims[1]] + v * d.L);
+      d.label = `axis along ${AXN[A]} through (${F.c.map((x) => +x.toFixed(1)).join(', ')})`;
+    } else {
+      const l2 = d.dir[0] ** 2 + d.dir[1] ** 2; if (l2 < 1) return;
+      const t = (dm[0] * d.dir[0] + dm[1] * d.dir[1]) / l2 * d.L;
+      if (d.h.what === 'start') { F.lo[A] = r01(Math.min(f0.lo[A] + t, F.hi[A] - 0.5)); d.label = `${AXN[A]} start ${F.lo[A]} mm · length ${+(F.hi[A] - F.lo[A]).toFixed(2)} mm`; }
+      else if (d.h.what === 'end') { F.hi[A] = r01(Math.max(f0.hi[A] + t, F.lo[A] + 0.5)); d.label = `${AXN[A]} end ${F.hi[A]} mm · length ${+(F.hi[A] - F.lo[A]).toFixed(2)} mm`; }
+      else { // the shared profile position
+        const x = f0.lo[A] + d.pos0 * (f0.hi[A] - f0.lo[A]) + t;
+        S.profile.pos = Math.round(Math.min(1, Math.max(0, (x - F.lo[A]) / (F.hi[A] - F.lo[A]))) * 100) / 100;
+        d.label = `stays put at ${S.profile.pos.toFixed(2)} of the range`;
+      }
+    }
+    buildMapsUI(); changed(false);
+  }
   // jamnut's operations in the view, in the body's own (undeformed) space: for a twist or taper
   // its axis line (dashed), the axis origin, and the stretch it acts over, from start to end, with
   // a ring at each end; for a bend the axis, the neutral plane, its line that stays put, and the
   // radius between them.
   const JAM_COL = { twist: '#d9822b', taper: '#8e44ad', bend: '#138d75' };
   function drawJam() {
-    if (!jamActive()) return;
+    drawOurs();
+    if (!jamActive()) { drawHandles(); return; }
     const b = S.box, ext = (i) => b.max[i] - b.min[i], diag = Math.hypot(ext(0), ext(1), ext(2));
     const at = (o, d, t) => [o[0] + d[0] * t, o[1] + d[1] * t, o[2] + d[2] * t];
     const path = (pts, col, w, dash = [], close = false) => {
@@ -1654,14 +1756,17 @@
       label(rim(s1), `${k} end · ${+o.length.toFixed(2)} mm`, col);
       ringScale *= 1.15;
     }
-    for (const h of jamHandles().reverse()) { // the drag handles (the axis's under the start's), larger under the mouse or while dragged
+    drawHandles();
+  }
+  function drawHandles() {
+    for (const h of [...jamHandles(), ...ourHandles()].reverse()) { // the drag handles (the axis's under the start's), larger under the mouse or while dragged
       const q = project(h.p); if (q[2] <= 0) continue;
       const on = hover === jamKey(h) || (drag && drag.kind === 'jam' && jamKey(drag.h) === jamKey(h)), r = on ? 7.5 : 5.5;
       octx.beginPath();
       if (h.shape === 'circle') octx.arc(q[0], q[1], r, 0, 2 * Math.PI);
       else if (h.shape === 'diamond') { octx.moveTo(q[0], q[1] - r - 1); octx.lineTo(q[0] + r + 1, q[1]); octx.lineTo(q[0], q[1] + r + 1); octx.lineTo(q[0] - r - 1, q[1]); octx.closePath(); }
       else octx.rect(q[0] - r, q[1] - r, 2 * r, 2 * r);
-      octx.fillStyle = on ? '#ffcc00' : '#fff'; octx.fill(); octx.lineWidth = 2; octx.strokeStyle = JAM_COL[h.op]; octx.stroke();
+      octx.fillStyle = on ? '#ffcc00' : '#fff'; octx.fill(); octx.lineWidth = 2; octx.strokeStyle = h.op === 'ours' ? OUR_COL : JAM_COL[h.op]; octx.stroke();
     }
   }
   function drawOverlay(C) {

@@ -1,11 +1,20 @@
 //! Exact programmed deformations (taper, twist, shear, bend) as a solidcore [`SpaceMap`], and
 //! their composition with a [`LatticeMap`]: the procedural map first, the lattice second.
 //!
-//! The formulas are the viewer's (`viewer/live.js`, `applyMap`), on the body's (unpadded) box:
-//! each deformation grows along its axis by a shared profile `f(t)`, `t = 0` at the box's low
-//! end and `1` at its high end, a cubic with `f(0) = 0`, `f(1) = 1` and end slopes `s0`, `s1`,
-//! carried on straight past the ends. The amount at `t` is `value · g(t)`, `g(t) = f(t) - f(pos)`,
-//! zero at the section that stays put.
+//! The formulas are the viewer's (`viewer/live.js`, `applyMap`), on a range box (by default the
+//! body's unpadded box) about an axis line through its centre `c` (which may be moved): each
+//! deformation grows along its axis by a shared profile `f(t)`, `t = 0` at the range's start
+//! and `1` at its end, a cubic with `f(0) = 0`, `f(1) = 1` and end slopes `s0`, `s1`, and held
+//! past the ends ([`Reg::Hold`]: nothing moves before the start, and past the end the shape
+//! moves rigidly by the end's amount; a bend runs on straight). The amount at `t` is
+//! `value · g(t)`, `g(t) = f(t) - f(pos)`, zero at the section that stays put.
+//!
+//! Held, the map is smooth only piece by piece: it creases at the start and end planes. Where
+//! each step's axis coordinate is left alone by the steps before it, those planes are planes in
+//! the body's space, and the map gives the kernel its pieces ([`SpaceMap::pieces`]: per axis
+//! before, within and after, each smooth everywhere), the faces split at the planes first
+//! (the server does). A chain without that runs on straight past the ends instead
+//! ([`Reg::Carry`], as before the range), and must not have the planes cross the body.
 //!
 //! Every formula is written once, generically over [`Num`]: `f64` for [`SpaceMap::map_point`],
 //! and [`Jet`] (an interval value with interval first and second partials, outward rounded) for
@@ -141,8 +150,13 @@ pub trait Num: Copy + Add<Output = Self> + Sub<Output = Self> + Mul<Output = Sel
     fn k(x: f64) -> Self;
     fn scale(self, s: f64) -> Self;
     fn sin_cos(self) -> (Self, Self);
-    /// The profile `f` at `self`.
-    fn prof(self, p: &Profile) -> Self;
+    /// Which of `(-inf, lo)`, `[lo, hi]` and `(hi, inf)` `self` meets.
+    fn meets(self, lo: f64, hi: f64) -> [bool; 3];
+    /// Both values' hull (a float is only ever one of them).
+    fn hull(self, o: Self) -> Self;
+    /// `self` with its value met with `[lo, hi]` (derivatives kept): for a piece that holds
+    /// only there.
+    fn clip(self, lo: f64, hi: f64) -> Self;
     /// `∫ cos φ` (or `sin φ`) from the table's start to `self`.
     fn integral(self, t: &Table, sine: bool) -> Self;
 }
@@ -157,8 +171,14 @@ impl Num for f64 {
     fn sin_cos(self) -> (Self, Self) {
         self.sin_cos()
     }
-    fn prof(self, p: &Profile) -> Self {
-        p.f(self)
+    fn meets(self, lo: f64, hi: f64) -> [bool; 3] {
+        [self < lo, (lo..=hi).contains(&self), self > hi]
+    }
+    fn hull(self, _o: Self) -> Self {
+        self
+    }
+    fn clip(self, lo: f64, hi: f64) -> Self {
+        self.clamp(lo, hi)
     }
     fn integral(self, t: &Table, sine: bool) -> Self {
         t.at(self, sine)
@@ -181,24 +201,19 @@ impl Num for Jet {
         let neg = |x: Ivl| Z - x;
         (self.apply(s, c, neg(s)), self.apply(c, neg(s), neg(c)))
     }
-    fn prof(self, p: &Profile) -> Self {
-        // Piece by piece over the pieces `self.v` meets, hulled: each piece's enclosure over all
-        // of `self.v` holds that piece's values on its part of it.
-        let t = self.v;
-        let mut out: Option<Jet> = None;
-        let mut take = |j: Jet| out = Some(out.map_or(j, |o| o.hull(j)));
-        if t.lo < 0.0 {
-            take(self.scale(p.s0));
+    fn meets(self, lo: f64, hi: f64) -> [bool; 3] {
+        [self.v.lo < lo, self.v.hi >= lo && self.v.lo <= hi, self.v.hi > hi]
+    }
+    fn hull(self, o: Self) -> Self {
+        Jet::hull(self, o)
+    }
+    fn clip(self, lo: f64, hi: f64) -> Self {
+        let (a, b) = (self.v.lo.max(lo), self.v.hi.min(hi));
+        if a <= b {
+            Self { v: Ivl::new(a, b), ..self }
+        } else {
+            self
         }
-        if t.hi >= 0.0 && t.lo <= 1.0 {
-            // s0·t + c2·t² + c3·t³, by Horner
-            let c = |x: f64| Jet::k(x);
-            take(self * (c(p.s0) + self * (c(p.c2) + self * c(p.c3))));
-        }
-        if t.hi > 1.0 {
-            take(Jet::k(1.0) + (self - Jet::k(1.0)).scale(p.s1));
-        }
-        out.unwrap_or(self)
     }
     fn integral(self, t: &Table, sine: bool) -> Self {
         let (v, h, dh) = t.enclose(self.v, sine);
@@ -210,7 +225,39 @@ impl Num for Jet {
 // The profile
 // ---------------------------------------------------------------------------------------------
 
-/// `f(t) = s0·t + c2·t² + c3·t³` on `[0, 1]`, straight past the ends.
+/// How the profile runs along one axis: what [`ProcMap`] is, or one of its pieces.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reg {
+    /// The map: the cubic on `[0, 1]`, held at 0 before and 1 after.
+    Hold,
+    /// The cubic on `[0, 1]`, straight past the ends (a chain that cannot be pieced).
+    Carry,
+    /// The piece within: the cubic everywhere.
+    Poly,
+    /// The piece before: 0 everywhere.
+    Zero,
+    /// The piece after: 1 everywhere.
+    One,
+}
+
+/// `[f; K]` from the pieces `piece(0)` (for `t` below 0), `piece(1)` (on `[0, 1]`) and
+/// `piece(2)` (above 1) that `t` meets, hulled.
+fn pick<N: Num, const K: usize>(t: N, piece: impl Fn(u8) -> [N; K]) -> [N; K] {
+    let m = t.meets(0.0, 1.0);
+    let mut out: Option<[N; K]> = None;
+    for (i, on) in m.into_iter().enumerate() {
+        if on {
+            let v = piece(i as u8);
+            out = Some(match out {
+                None => v,
+                Some(o) => std::array::from_fn(|j| o[j].hull(v[j])),
+            });
+        }
+    }
+    out.unwrap_or_else(|| piece(1))
+}
+
+/// `f(t) = s0·t + c2·t² + c3·t³` on `[0, 1]`; past the ends as a [`Reg`] says.
 #[derive(Clone, Copy, Debug)]
 pub struct Profile {
     pub s0: f64,
@@ -242,6 +289,7 @@ impl Profile {
     pub fn linear(&self) -> bool {
         (self.s0 - 1.0).abs() < 1e-12 && (self.s1 - 1.0).abs() < 1e-12
     }
+    /// `f` run on straight past the ends ([`Reg::Carry`]).
     pub fn f(&self, t: f64) -> f64 {
         if t < 0.0 {
             self.s0 * t
@@ -251,7 +299,35 @@ impl Profile {
             t * (self.s0 + t * (self.c2 + t * self.c3))
         }
     }
-    /// `(f, f', f'')` enclosed over `t`, hulled over the pieces it meets.
+    /// `f` in any [`Num`], past the ends as `reg` says.
+    fn at<N: Num>(&self, t: N, reg: Reg) -> N {
+        let poly = |t: N| t * (N::k(self.s0) + t * (N::k(self.c2) + t * N::k(self.c3)));
+        match reg {
+            Reg::Poly => poly(t),
+            Reg::Zero => N::k(0.0),
+            Reg::One => N::k(1.0),
+            Reg::Hold => pick(t, |i| [match i {
+                0 => N::k(0.0),
+                1 => poly(t.clip(0.0, 1.0)),
+                _ => N::k(1.0),
+            }])[0],
+            Reg::Carry => pick(t, |i| [match i {
+                0 => t.scale(self.s0),
+                1 => poly(t),
+                _ => N::k(1.0) + (t - N::k(1.0)).scale(self.s1),
+            }])[0],
+        }
+    }
+    /// `(f, f', f'')` of the cubic alone, enclosed over `t`.
+    fn enclose_poly(&self, t: Ivl) -> (Ivl, Ivl, Ivl) {
+        let c = Ivl::from;
+        let f = t * (c(self.s0) + t * (c(self.c2) + t * c(self.c3)));
+        let f1 = c(self.s0) + t * (c(2.0 * self.c2) + t * c(3.0 * self.c3));
+        let f2 = c(2.0 * self.c2) + t * c(6.0 * self.c3);
+        (f, f1, f2)
+    }
+    /// `(f, f', f'')` enclosed over `t`, run on straight past the ends, hulled over the pieces
+    /// it meets.
     fn enclose(&self, t: Ivl) -> (Ivl, Ivl, Ivl) {
         let mut out: Option<(Ivl, Ivl, Ivl)> = None;
         let mut take = |x: (Ivl, Ivl, Ivl)| out = Some(out.map_or(x, |o| (o.0.hull(x.0), o.1.hull(x.1), o.2.hull(x.2))));
@@ -276,11 +352,13 @@ impl Profile {
 // The bend's spine integral
 // ---------------------------------------------------------------------------------------------
 
-/// `A(t) = ∫_{T0}^{t} (cos φ, sin φ) dτ` with `φ = θ·(f(τ) - f(pos))`, tabulated on `[T0, T1]`.
+/// `A(t) = ∫_{T0}^{t} (cos φ, sin φ) dτ` with `φ = θ·(f(τ) - f(pos))`, tabulated on `[T0, T1]`,
+/// for `f` the cubic alone (`carry` false) or run on straight past the ends.
 #[derive(Clone, Debug)]
 pub struct Table {
     th: f64,
     prof: Profile,
+    carry: bool,
     /// Node values, certified: `[cos, sin]` integrals at `T0 + k·DT`.
     nodes: Vec<[Ivl; 2]>,
 }
@@ -291,12 +369,12 @@ const PANELS: usize = 6144; // up to 1.25: the padded box with room to spare
 
 impl Table {
     fn phi(&self, t: Ivl) -> (Ivl, Ivl, Ivl) {
-        let (f, f1, f2) = self.prof.enclose(t);
+        let (f, f1, f2) = if self.carry { self.prof.enclose(t) } else { self.prof.enclose_poly(t) };
         let th = Ivl::from(self.th);
         (th * (f - Ivl::from(self.prof.fpos)), th * f1, th * f2)
     }
-    fn new(th: f64, prof: Profile) -> Self {
-        let mut t = Self { th, prof, nodes: Vec::with_capacity(PANELS + 1) };
+    fn new(th: f64, prof: Profile, carry: bool) -> Self {
+        let mut t = Self { th, prof, carry, nodes: Vec::with_capacity(PANELS + 1) };
         let mut acc = [Z, Z];
         t.nodes.push(acc);
         let dt = Ivl::from(DT);
@@ -341,7 +419,8 @@ impl Table {
         let i = usize::from(sine);
         let base = self.nodes[k][i].mid();
         let h = |x: f64| {
-            let ph = self.th * (self.prof.f(x) - self.prof.fpos);
+            let f = if self.carry { self.prof.f(x) } else { self.prof.at(x, Reg::Poly) };
+            let ph = self.th * (f - self.prof.fpos);
             if sine {
                 ph.sin()
             } else {
@@ -377,16 +456,23 @@ pub enum Op {
     /// X leans by `v` over the box height.
     Shear { v: f64 },
     /// `v` degrees about `axis`, along the longer of the other two axes.
-    Bend { axis: usize, v: f64, table: Option<Table> },
+    Bend { axis: usize, v: f64, table: Option<std::sync::Arc<Table>> },
 }
 
-/// The programmed deformations in the order they apply, on the body's box.
+/// The programmed deformations in the order they apply, on a range box about an axis line.
 #[derive(Clone, Debug)]
 pub struct ProcMap {
+    /// The range: `t` runs from 0 at `min[a]` to 1 at `max[a]` along each axis `a`.
     min: [f64; 3],
     max: [f64; 3],
+    /// The axis lines run through `c` (the taper's and twist's centre, the bend's neutral line).
     c: [f64; 3],
+    /// The box the bend's spine is picked by (the body's), so moving the range never flips it.
+    pick: ([f64; 3], [f64; 3]),
     prof: Profile,
+    /// How the profile runs along each axis: [`Reg::Hold`] for the map, a piece's regimes, or
+    /// [`Reg::Carry`] everywhere for a chain that cannot be pieced.
+    reg: [Reg; 3],
     ops: Vec<Op>,
     /// Float evaluation error to cover (the bend tables'), mm.
     slack: f64,
@@ -407,13 +493,14 @@ enum Twin {
 }
 
 impl Twin {
-    /// The smooth map the hooks ask: the twist's or taper's piece within its two planes (which
-    /// is the whole map between them, its law unclamped), the bend itself.
-    fn with<R>(&self, f: impl FnOnce(&dyn SpaceMap) -> R) -> Option<R> {
+    /// The smooth map the hooks ask: the twist's or taper's piece `piece` (0 before its start,
+    /// 1 within its two planes, its law unclamped, 2 past its end), the bend itself (as piece 1:
+    /// his bend is circular everywhere, ours runs on straight past the range).
+    fn with<R>(&self, piece: usize, f: impl FnOnce(&dyn SpaceMap) -> R) -> Option<R> {
         match self {
-            Twin::Twist(m) => m.pieces().get(1).map(|p| f(p.as_ref())),
-            Twin::Taper(m) => m.pieces().get(1).map(|p| f(p.as_ref())),
-            Twin::Bend(m) => Some(f(m)),
+            Twin::Twist(m) => m.pieces().get(piece).map(|p| f(p.as_ref())),
+            Twin::Taper(m) => m.pieces().get(piece).map(|p| f(p.as_ref())),
+            Twin::Bend(m) => (piece == 1).then(|| f(m)),
         }
     }
 }
@@ -426,6 +513,15 @@ fn bend_frame(min: [f64; 3], max: [f64; 3], k: usize) -> (usize, usize) {
     let rank = |i: usize| ext(i) + if i == 2 { 1e-6 } else if i == 0 { 5e-7 } else { 0.0 };
     let a = if rank(o[0]) >= rank(o[1]) { o[0] } else { o[1] };
     (a, if o[0] == a { o[1] } else { o[0] })
+}
+
+/// The axis whose coordinate `op`'s `t` is measured along (the bend's spine).
+fn t_axis(op: &Op, pick: ([f64; 3], [f64; 3])) -> usize {
+    match op {
+        Op::Shear { .. } => 2,
+        Op::Taper { axis, .. } | Op::Twist { axis, .. } => *axis,
+        Op::Bend { axis, .. } => bend_frame(pick.0, pick.1, *axis).0,
+    }
 }
 
 /// Whether `op` leaves coordinate `i` where it is.
@@ -442,11 +538,49 @@ impl ProcMap {
     /// # Errors
     /// [`SolidError::InvalidInput`] for an unknown kind, an axis past 2 or a flat box.
     pub fn new(min: [f64; 3], max: [f64; 3], prof: Profile, ops: &[(String, usize, f64)]) -> Result<Self> {
-        if (0..3).any(|a| !(max[a] > min[a])) {
+        let c = std::array::from_fn(|a| 0.5 * (min[a] + max[a]));
+        Self::with_range((min, max), min, max, c, prof, ops)
+    }
+
+    /// [`ProcMap::new`] on the range `min`..`max` about the axis lines through `c`, the bend's
+    /// spine picked by the box `pick` (the body's).
+    ///
+    /// # Errors
+    /// As [`ProcMap::new`]; a flat range too.
+    pub fn with_range(
+        pick: ([f64; 3], [f64; 3]),
+        min: [f64; 3],
+        max: [f64; 3],
+        c: [f64; 3],
+        prof: Profile,
+        ops: &[(String, usize, f64)],
+    ) -> Result<Self> {
+        if (0..3).any(|a| !(max[a] > min[a]) || !(pick.1[a] > pick.0[a]) || !c[a].is_finite()) {
             return Err(SolidError::invalid_input(OP, "the box is flat"));
         }
+        let mut parsed = Vec::new();
+        for (kind, axis, v) in ops {
+            if *axis > 2 || !v.is_finite() {
+                return Err(SolidError::invalid_input(OP, "bad axis or value"));
+            }
+            if *v != 0.0 {
+                parsed.push((kind.as_str(), *axis, *v));
+            }
+        }
+        // Pieceable: every step's `t` axis is left alone by the steps before it.
+        let probe: Vec<Op> = parsed
+            .iter()
+            .map(|&(k, axis, v)| match k {
+                "taper" => Op::Taper { axis, v },
+                "twist" => Op::Twist { axis, v },
+                "shear" => Op::Shear { v },
+                _ => Op::Bend { axis, v, table: None },
+            })
+            .collect();
+        let pieceable = (0..probe.len()).all(|i| (0..i).all(|j| preserves(&probe[j], t_axis(&probe[i], pick))));
+        let reg = [if pieceable { Reg::Hold } else { Reg::Carry }; 3];
         let mut out = Vec::new();
-        let mut slack = 1e-12 * (0..3).map(|a| min[a].abs().max(max[a].abs())).fold(1.0, f64::max);
+        let mut slack = 1e-12 * (0..3).map(|a| min[a].abs().max(max[a].abs()).max(c[a].abs())).fold(1.0, f64::max);
         for (kind, axis, v) in ops {
             if *axis > 2 || !v.is_finite() {
                 return Err(SolidError::invalid_input(OP, "bad axis or value"));
@@ -459,9 +593,9 @@ impl ProcMap {
                 "twist" => Op::Twist { axis: *axis, v: *v },
                 "shear" => Op::Shear { v: *v },
                 "bend" => {
-                    let table = (!prof.linear()).then(|| Table::new(v.to_radians(), prof));
+                    let table = (!prof.linear()).then(|| std::sync::Arc::new(Table::new(v.to_radians(), prof, !pieceable)));
                     if let Some(t) = &table {
-                        let (s, _) = bend_frame(min, max, *axis);
+                        let (s, _) = bend_frame(pick.0, pick.1, *axis);
                         slack += 4.0 * t.width() * (max[s] - min[s]);
                     }
                     Op::Bend { axis: *axis, v: *v, table }
@@ -469,10 +603,87 @@ impl ProcMap {
                 _ => return Err(SolidError::invalid_input(OP, "unknown deformation")),
             });
         }
-        let c = std::array::from_fn(|a| 0.5 * (min[a] + max[a]));
-        let mut m = Self { min, max, c, prof, ops: out, slack, twin: None };
+        let mut m = Self { min, max, c, pick, prof, reg, ops: out, slack, twin: None };
         m.twin = m.make_twin();
         Ok(m)
+    }
+
+    /// The axes some step measures its `t` along, each once.
+    fn t_axes(&self) -> Vec<usize> {
+        let mut out: Vec<usize> = self.ops.iter().map(|op| t_axis(op, self.pick)).collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// Whether the map is held past the ends, piece by piece ([`Reg::Hold`]).
+    pub fn pieced(&self) -> bool {
+        self.reg.iter().all(|r| *r == Reg::Hold) && !self.ops.is_empty()
+    }
+
+    /// The planes the map creases at that cross the box `lo`..`hi` (more than `gap` inside it):
+    /// `(axis, coordinate)`, each a range end along an axis some step measures `t` along.
+    pub fn crease_planes(&self, lo: [f64; 3], hi: [f64; 3], gap: f64) -> Vec<(usize, f64)> {
+        let mut out = Vec::new();
+        for a in self.t_axes() {
+            for z in [self.min[a], self.max[a]] {
+                if lo[a] < z - gap && hi[a] > z + gap {
+                    out.push((a, z));
+                }
+            }
+        }
+        out
+    }
+
+    /// The pieces' regimes: before, within or after along each `t` axis (the others held).
+    fn piece_regs(&self) -> Vec<[Reg; 3]> {
+        let axes = self.t_axes();
+        let mut out = vec![[Reg::Hold; 3]];
+        for &a in &axes {
+            out = out
+                .into_iter()
+                .flat_map(|r| {
+                    [Reg::Zero, Reg::Poly, Reg::One].map(|x| {
+                        let mut r = r;
+                        r[a] = x;
+                        r
+                    })
+                })
+                .collect();
+        }
+        out
+    }
+
+    /// This map with the regimes `reg` (a piece of it).
+    fn with_reg(&self, reg: [Reg; 3]) -> Self {
+        Self { reg, ..self.clone() }
+    }
+
+    /// The twin's piece that is this map: 1 (within) where every `t` axis runs the cubic, 0 or 2
+    /// for a lone step's piece before or after (his pieces hold the law's ends as ours do).
+    fn twin_piece(&self) -> Option<usize> {
+        let axes = self.t_axes();
+        if axes.iter().all(|&a| self.reg[a] == Reg::Poly) {
+            return Some(1);
+        }
+        match (axes.as_slice(), self.ops.len()) {
+            ([a], 1) => match self.reg[*a] {
+                Reg::Zero => Some(0),
+                Reg::One => Some(2),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The slab of the body's space where piece regime `r` along axis `a` is the map.
+    fn slab(&self, a: usize, r: Reg) -> (f64, f64) {
+        match r {
+            Reg::Zero => (f64::NEG_INFINITY, self.min[a]),
+            Reg::Poly => (self.min[a], self.max[a]),
+            Reg::One => (self.max[a], f64::INFINITY),
+            Reg::Hold | Reg::Carry => (f64::NEG_INFINITY, f64::INFINITY),
+        }
     }
 
     /// The profile as one of jamnut's laws in `u = t`: `f(u) - f(pos)`, and `f(u)` alone.
@@ -524,7 +735,7 @@ impl ProcMap {
             Op::Bend { axis, v, table: None } => {
                 // A circle of radius ls / θ about the axis `k`, the section at `pos` kept.
                 let th = v.to_radians();
-                let (sx, ex) = bend_frame(min, max, *axis);
+                let (sx, ex) = bend_frame(self.pick.0, self.pick.1, *axis);
                 let ls = max[sx] - min[sx];
                 let r = ls / th;
                 let mut o = c;
@@ -545,7 +756,7 @@ impl ProcMap {
         let k = Kernel::new(&solidcore::kernel::KernelOptions::default());
         let size = (0..3).map(|a| max[a] - min[a]).fold(0.0, f64::max).max(1.0);
         tries.into_iter().find(|t| {
-            t.with(|m| {
+            t.with(1, |m| {
                 (0..27).all(|i| {
                     let f = [i % 3, (i / 3) % 3, i / 9].map(|j| j as f64 / 2.0);
                     let p: [f64; 3] = std::array::from_fn(|a| min[a] + f[a] * (max[a] - min[a]));
@@ -562,11 +773,7 @@ impl ProcMap {
     /// but the last leaving that coordinate alone: the map then takes each such plane to a
     /// plane affinely, so it keeps every direction square to the axis straight (evenly).
     fn slice_axis(&self) -> Option<usize> {
-        let planar = |op: &Op| match op {
-            Op::Shear { .. } => 2,
-            Op::Taper { axis, .. } | Op::Twist { axis, .. } => *axis,
-            Op::Bend { axis, .. } => bend_frame(self.min, self.max, *axis).0,
-        };
+        let planar = |op: &Op| t_axis(op, self.pick);
         let first = planar(self.ops.first()?);
         let n = self.ops.len();
         self.ops
@@ -580,8 +787,8 @@ impl ProcMap {
         self.ops.is_empty()
     }
 
-    fn g<N: Num>(&self, t: N) -> N {
-        t.prof(&self.prof) - N::k(self.prof.fpos)
+    fn g<N: Num>(&self, t: N, reg: Reg) -> N {
+        self.prof.at(t, reg) - N::k(self.prof.fpos)
     }
 
     /// The map, in any [`Num`].
@@ -590,18 +797,19 @@ impl ProcMap {
         let mut q = p;
         for op in &self.ops {
             let p = q;
+            let reg = self.reg[t_axis(op, self.pick)];
             match op {
                 Op::Shear { v } => {
                     let lz = max[2] - min[2];
                     let tz = (p[2] - N::k(min[2])).scale(1.0 / lz);
-                    q[0] = p[0] + self.g(tz).scale(v * lz);
+                    q[0] = p[0] + self.g(tz, reg).scale(v * lz);
                 }
                 Op::Taper { axis, v } => {
                     let a = *axis;
                     let (u, w) = ((a + 1) % 3, (a + 2) % 3);
                     let t = (p[a] - N::k(min[a])).scale(1.0 / (max[a] - min[a]));
                     let d0 = 1.0 - v * self.prof.fpos;
-                    let s = (N::k(1.0) - t.prof(&self.prof).scale(*v)).scale(1.0 / d0);
+                    let s = (N::k(1.0) - self.prof.at(t, reg).scale(*v)).scale(1.0 / d0);
                     q[u] = N::k(c[u]) + (p[u] - N::k(c[u])) * s;
                     q[w] = N::k(c[w]) + (p[w] - N::k(c[w])) * s;
                 }
@@ -609,31 +817,52 @@ impl ProcMap {
                     let a = *axis;
                     let (u, w) = ((a + 1) % 3, (a + 2) % 3);
                     let t = (p[a] - N::k(min[a])).scale(1.0 / (max[a] - min[a]));
-                    let (sn, cs) = self.g(t).scale(v.to_radians()).sin_cos();
+                    let (sn, cs) = self.g(t, reg).scale(v.to_radians()).sin_cos();
                     let (x, y) = (p[u] - N::k(c[u]), p[w] - N::k(c[w]));
                     q[u] = N::k(c[u]) + cs * x - sn * y;
                     q[w] = N::k(c[w]) + sn * x + cs * y;
                 }
                 Op::Bend { axis, v, table } => {
                     let th = v.to_radians();
-                    let (s, e) = bend_frame(min, max, *axis);
+                    let (s, e) = bend_frame(self.pick.0, self.pick.1, *axis);
                     let ls = max[s] - min[s];
                     let ts = (p[s] - N::k(min[s])).scale(1.0 / ls);
                     let sp = min[s] + self.prof.pos * ls;
-                    let phi = self.g(ts).scale(th);
-                    let (sn, cs) = phi.sin_cos();
-                    let d = p[e] - N::k(c[e]);
-                    let (xs, xe) = match table {
-                        None => {
-                            let r = ls / th;
-                            (sn.scale(r), (N::k(1.0) - cs).scale(r))
-                        }
-                        Some(tab) => {
-                            let a0c = N::k(self.prof.pos).integral(tab, false);
-                            let a0s = N::k(self.prof.pos).integral(tab, true);
-                            ((ts.integral(tab, false) - a0c).scale(ls), (ts.integral(tab, true) - a0s).scale(ls))
-                        }
+                    // The spine from the position to `x` and the tangent's angle there, with the
+                    // profile run as the cubic (or on straight, carried).
+                    let inner = if reg == Reg::Carry { Reg::Carry } else { Reg::Poly };
+                    let spine = |x: N| -> [N; 4] {
+                        let (sn, cs) = self.g(x, inner).scale(th).sin_cos();
+                        let (xs, xe) = match table {
+                            None => {
+                                let r = ls / th;
+                                (sn.scale(r), (N::k(1.0) - cs).scale(r))
+                            }
+                            Some(tab) => {
+                                let a0c = N::k(self.prof.pos).integral(tab, false);
+                                let a0s = N::k(self.prof.pos).integral(tab, true);
+                                ((x.integral(tab, false) - a0c).scale(ls), (x.integral(tab, true) - a0s).scale(ls))
+                            }
+                        };
+                        [xs, xe, sn, cs]
                     };
+                    // Held past an end `te`: on straight along the end's tangent.
+                    let straight = |te: f64| -> [N; 4] {
+                        let [xs, xe, sn, cs] = spine(N::k(te));
+                        let dt = (ts - N::k(te)).scale(ls);
+                        [xs + dt * cs, xe + dt * sn, sn, cs]
+                    };
+                    let [xs, xe, sn, cs] = match reg {
+                        Reg::Poly | Reg::Carry => spine(ts),
+                        Reg::Zero => straight(0.0),
+                        Reg::One => straight(1.0),
+                        Reg::Hold => pick(ts, |i| match i {
+                            0 => straight(0.0),
+                            1 => spine(ts.clip(0.0, 1.0)),
+                            _ => straight(1.0),
+                        }),
+                    };
+                    let d = p[e] - N::k(c[e]);
                     q[s] = N::k(sp) + xs - d * sn;
                     q[e] = N::k(c[e]) + xe + d * cs;
                 }
@@ -822,30 +1051,63 @@ impl SpaceMap for ExactThenLattice {
     // The hooks hold only for the programmed map alone: a lattice edit after it keeps no line
     // straight and no surface's kind. `SC_DEFORM_HOOKS=0` turns them off (to compare).
 
-    /// A lone twist or taper's third derivatives from its twin, over a box between its start
-    /// and end planes (outside them ours runs on straight and his piece does not); a circular
-    /// bend's anywhere.
+    /// A lone twist, taper or circular bend's third derivatives from its twin, for the piece
+    /// within (the cubic everywhere, as his piece within runs its law).
     fn enclose_third_jet(&self, k: &Kernel, p_box: Box3) -> Result<Option<ThirdJetEnclosure>> {
-        let Some(twin) = self.hooks() else { return Ok(None) };
-        let inside = |a: usize| p_box[a].0 >= self.proc.min[a] && p_box[a].1 <= self.proc.max[a];
-        let ok = match (twin, self.proc.ops.first()) {
-            (Twin::Bend(_), _) => true,
-            (_, Some(Op::Twist { axis, .. } | Op::Taper { axis, .. })) => inside(*axis),
-            _ => false,
-        };
-        if !ok {
-            return Ok(None);
+        let (Some(twin), Some(i)) = (self.hooks(), self.proc.twin_piece()) else { return Ok(None) };
+        twin.with(i, |m| m.enclose_third_jet(k, p_box)).unwrap_or(Ok(None))
+    }
+
+    /// Held, the map's pieces: before, within or after its range along each axis a step
+    /// measures along, each smooth everywhere ([`ProcMap::piece_regs`]).
+    fn pieces(&self) -> Vec<Box<dyn SpaceMap + '_>> {
+        if !self.proc.pieced() || std::env::var_os("SC_DEFORM_PIECES").is_some_and(|v| v == "0") {
+            return Vec::new();
         }
-        twin.with(|m| m.enclose_third_jet(k, p_box)).unwrap_or(Ok(None))
+        self.proc
+            .piece_regs()
+            .into_iter()
+            .map(|r| Box::new(ExactThenLattice { proc: self.proc.with_reg(r), lattice: self.lattice.clone() }) as Box<dyn SpaceMap>)
+            .collect()
+    }
+
+    /// The piece and the map are the same map on the piece's slab (its regime's stretch of each
+    /// axis), and both are Lipschitz: from a point of the box, moving each coordinate in turn
+    /// onto the slab stays in the box (where the box meets the slab along every axis) and
+    /// changes either by at most the overshoot past the slab times its derivative's column
+    /// there. `None` where the box misses the slab along an axis.
+    fn piece_gap(&self, piece: usize, p_box: Box3) -> Option<f64> {
+        if !self.proc.pieced() {
+            return None;
+        }
+        let reg = *self.proc.piece_regs().get(piece)?;
+        let mut over = [0.0f64; 3];
+        for a in self.proc.t_axes() {
+            let (lo, hi) = self.proc.slab(a, reg[a]);
+            if p_box[a].1 < lo || p_box[a].0 > hi {
+                return None;
+            }
+            over[a] = (lo - p_box[a].0).max(0.0) + (p_box[a].1 - hi).max(0.0);
+        }
+        if over.iter().all(|&o| o == 0.0) {
+            return Some(0.0);
+        }
+        let k = Kernel::new(&solidcore::kernel::KernelOptions::default());
+        let other = ExactThenLattice { proc: self.proc.with_reg(reg), lattice: self.lattice.clone() };
+        let (ja, _) = self.jets(&k, p_box, false).ok()??;
+        let (jb, _) = other.jets(&k, p_box, false).ok()??;
+        let col = |j: &[[Ivl; 3]; 3], a: usize| (0..3).map(|r| j[r][a].mag().powi(2)).sum::<f64>().sqrt();
+        let gap: f64 = (0..3).filter(|&a| over[a] > 0.0).map(|a| over[a] * (col(&ja, a) + col(&jb, a))).sum();
+        (gap.is_finite()).then_some(gap * (1.0 + 1e-9) + 4.0 * self.proc.slack)
     }
 
     /// The twin's exact image. (A plane square to an axis every step leaves alone maps into
     /// itself, but where the map moves its points within it the kernel keeps the face's old
     /// trims on it, so such planes are refitted.)
     fn exact_surface(&self, k: &Kernel, surface: &Surface, domain: &Extent2d) -> Result<Option<Surface>> {
-        match self.hooks() {
-            Some(twin) => Ok(twin.with(|m| m.exact_surface(k, surface, domain)).transpose()?.flatten()),
-            None => Ok(None),
+        match (self.hooks(), self.proc.twin_piece()) {
+            (Some(twin), Some(i)) => Ok(twin.with(i, |m| m.exact_surface(k, surface, domain)).transpose()?.flatten()),
+            _ => Ok(None),
         }
     }
 
@@ -854,9 +1116,9 @@ impl SpaceMap for ExactThenLattice {
         if !self.hooks_on() {
             return Ok(None);
         }
-        match &self.proc.twin {
-            Some(twin) => Ok(twin.with(|m| m.exact_curve(k, curve, interval)).transpose()?.flatten()),
-            None => Ok(None),
+        match (self.hooks(), self.proc.twin_piece()) {
+            (Some(twin), Some(i)) => Ok(twin.with(i, |m| m.exact_curve(k, curve, interval)).transpose()?.flatten()),
+            _ => Ok(None),
         }
     }
 
@@ -891,8 +1153,10 @@ impl ExactThenLattice {
     fn hooks_on(&self) -> bool {
         self.lattice.is_none() && std::env::var_os("SC_DEFORM_HOOKS").is_none_or(|v| v != "0")
     }
+    /// The twin, where it is this map: for the piece within (held, the whole map is not his
+    /// piece within past the ends).
     fn hooks(&self) -> Option<&Twin> {
-        if self.hooks_on() {
+        if self.hooks_on() && self.proc.twin_piece().is_some() {
             self.proc.twin.as_ref()
         } else {
             None
@@ -938,8 +1202,92 @@ mod tests {
             }
             let all = vec![("taper".to_string(), 2, 0.3), ("twist".to_string(), 2, 45.0), ("bend".to_string(), 1, 40.0)];
             out.push(ProcMap::new(min, max, p, &all).unwrap());
+            // A shortened range about a moved axis: held past its ends.
+            out.push(ProcMap::with_range((min, max), [-10.0, -10.0, 8.0], [10.0, 10.0, 31.0], [2.0, -1.5, 19.5], p, &all).unwrap());
+            out.push(ProcMap::with_range((min, max), [-10.0, -10.0, 8.0], [10.0, 10.0, 31.0], [2.0, -1.5, 19.5], p, &ops("shear", 2, 0.3)).unwrap());
         }
         out
+    }
+
+    /// Held: before the range's start and past its end each slice moves as the end slice does
+    /// (rigidly for a twist), so two points apart along the axis there stay as far apart.
+    #[test]
+    fn held_past_the_ends() {
+        let (min, max) = ([-10.0, -10.0, 0.0], [10.0, 10.0, 40.0]);
+        for (s, e, pos) in [(0.0, 0.0, 0.5), (-1.0, 0.6, 0.0), (0.7, -0.4, 0.3)] {
+            let p = Profile::from_sliders(s, e, pos);
+            for kind in ["twist", "taper"] {
+                let m = ProcMap::with_range((min, max), [-10.0, -10.0, 10.0], [10.0, 10.0, 30.0], [1.0, 2.0, 20.0], p, &[(kind.into(), 2, if kind == "twist" { 90.0 } else { 0.4 })]).unwrap();
+                assert!(m.pieced());
+                for (z0, z1) in [(0.0, 9.0), (31.0, 40.0)] {
+                    let (a, b) = (m.eval([5.0, -3.0, z0]), m.eval([5.0, -3.0, z1]));
+                    assert!((a[0] - b[0]).abs() < 1e-12 && (a[1] - b[1]).abs() < 1e-12 && (b[2] - a[2] - (z1 - z0)).abs() < 1e-12, "{kind} {a:?} {b:?}");
+                }
+            }
+            // A bend runs on straight past the ends: equal steps along the spine stay equal steps.
+            let m = ProcMap::with_range((min, max), [-10.0, -10.0, 10.0], [10.0, 10.0, 30.0], [0.0, 0.0, 20.0], p, &[("bend".into(), 1, 60.0)]).unwrap();
+            for zs in [[0.0, 3.0, 6.0], [32.0, 35.0, 38.0]] {
+                let q = zs.map(|z| m.eval([1.0, 0.0, z]));
+                let d1: Vec<f64> = (0..3).map(|i| q[1][i] - q[0][i]).collect();
+                let d2: Vec<f64> = (0..3).map(|i| q[2][i] - q[1][i]).collect();
+                assert!((0..3).all(|i| (d1[i] - d2[i]).abs() < 1e-9), "bend {zs:?}: {d1:?} {d2:?}");
+                assert!(((d1[0] * d1[0] + d1[2] * d1[2]).sqrt() - 3.0).abs() < 1e-9);
+            }
+        }
+        // A chain whose later step's axis an earlier one moves is not pieced: it carries on.
+        let lin = Profile::from_sliders(0.0, 0.0, 0.5);
+        let crossed = ProcMap::new(min, max, lin, &[("bend".into(), 1, 40.0), ("twist".into(), 2, 30.0)]).unwrap();
+        assert!(!crossed.pieced());
+        assert_eq!(crossed.crease_planes([-10.0, -10.0, 0.0], [10.0, 10.0, 40.0], 1e-9), vec![]);
+        let short = ProcMap::with_range((min, max), [-10.0, -10.0, 5.0], [10.0, 10.0, 40.0], [0.0; 3], lin, &[("twist".into(), 2, 30.0)]).unwrap();
+        assert_eq!(short.crease_planes(min, max, 1e-9), vec![(2, 5.0)]);
+    }
+
+    /// Each piece is the map on its slab, and its gap bound holds the difference at points of
+    /// boxes that reach past the slab.
+    #[test]
+    fn pieces_and_their_gaps() {
+        let k = Kernel::new(&solidcore::kernel::KernelOptions::default());
+        let mut seed = 11u64;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        for m in maps().into_iter().filter(|m| m.pieced()) {
+            let e = ExactThenLattice { proc: m.clone(), lattice: None };
+            let pieces = e.pieces();
+            assert_eq!(pieces.len(), 3usize.pow(m.t_axes().len() as u32));
+            for _ in 0..60 {
+                // Boxes near the range's ends, some just across them.
+                let a = m.t_axes()[0];
+                let end = if rnd() < 0.5 { m.min[a] } else { m.max[a] };
+                let mut c = [-10.0 + 20.0 * rnd(), -10.0 + 20.0 * rnd(), 20.0];
+                c[a] = end + (rnd() - 0.5) * 2.0;
+                let w = [0.5 + 4.0 * rnd(), 0.5 + 4.0 * rnd(), 1e-3 + 0.5 * rnd()];
+                let mut b: Box3 = std::array::from_fn(|i| (c[i] - w[i], c[i] + w[i]));
+                if rnd() < 0.5 {
+                    b[a] = (end - 1e-7, end + 0.3); // just across, as a face on the plane is
+                }
+                let mut any = false;
+                let mut least = f64::INFINITY;
+                for (i, piece) in pieces.iter().enumerate() {
+                    let Some(g) = e.piece_gap(i, b) else { continue };
+                    any = true;
+                    least = least.min(g);
+                    for _ in 0..20 {
+                        let p: [f64; 3] = std::array::from_fn(|r| b[r].0 + (b[r].1 - b[r].0) * rnd());
+                        let q = m.eval(p);
+                        let r = piece.map_point(&k, Point3::new(p[0], p[1], p[2])).unwrap();
+                        let d = ((r.x - q[0]).powi(2) + (r.y - q[1]).powi(2) + (r.z - q[2]).powi(2)).sqrt();
+                        assert!(d <= g + 1e-12, "piece {i}: gap {d} over the bound {g} in {b:?}");
+                    }
+                }
+                assert!(any, "no piece bounds {b:?}");
+                if b[a].0 > end - 1e-6 {
+                    assert!(least < 1e-5, "a box 1e-7 across the plane: least gap {least}");
+                }
+            }
+        }
     }
 
     /// A lone twist or taper under any profile, and a bend with a linear one, get jamnut's map
@@ -954,7 +1302,7 @@ mod tests {
             let p = Profile::from_sliders(s, e, pos);
             for m in [one("twist", 2, 90.0, p), one("twist", 0, -45.0, p), one("taper", 2, 0.5, p), one("taper", 1, -0.3, p)] {
                 let twin = m.twin.as_ref().unwrap_or_else(|| panic!("no twin for {:?} {s} {e} {pos}", m.ops));
-                twin.with(|t| {
+                twin.with(1, |t| {
                     for i in 0..50 {
                         let f = [(i * 7 % 11) as f64 / 10.0, (i * 3 % 7) as f64 / 6.0, (i * 5 % 13) as f64 / 12.0];
                         let q: [f64; 3] = std::array::from_fn(|a| min[a] + f[a] * (max[a] - min[a]));
@@ -962,6 +1310,19 @@ mod tests {
                         assert!((w[0] - g.x).abs() + (w[1] - g.y).abs() + (w[2] - g.z).abs() < 1e-9, "{:?} at {q:?}", m.ops);
                     }
                 });
+            }
+            // His pieces before and after are ours, beyond the range.
+            for m in [one("twist", 2, 90.0, p), one("taper", 2, 0.5, p)] {
+                let twin = m.twin.as_ref().unwrap();
+                for (piece, reg, z) in [(0usize, Reg::Zero, -7.0), (2, Reg::One, 46.0), (0, Reg::Zero, 3.0), (2, Reg::One, 30.0)] {
+                    let ours = m.with_reg([Reg::Hold, Reg::Hold, reg]);
+                    assert_eq!(ours.twin_piece(), Some(piece));
+                    twin.with(piece, |t| {
+                        let q = [4.0, -3.0, z];
+                        let (w, g) = (ours.eval(q), t.map_point(&k, Point3::new(q[0], q[1], q[2])).unwrap());
+                        assert!((w[0] - g.x).abs() + (w[1] - g.y).abs() + (w[2] - g.z).abs() < 1e-9, "{:?} piece {piece} at {q:?}: {w:?} vs {g:?}", m.ops);
+                    });
+                }
             }
             let bend = one("bend", 1, 60.0, p);
             assert_eq!(bend.twin.is_some(), p.linear(), "bend twin with profile {s} {e}");
@@ -1023,7 +1384,7 @@ mod tests {
     #[test]
     fn bend_table_matches_quadrature() {
         let p = Profile::from_sliders(-1.0, 0.6, 0.2);
-        let t = Table::new(1.2, p);
+        let t = Table::new(1.2, p, true);
         assert!(t.width() < 1e-9, "table width {}", t.width());
         for &x in &[-0.1, 0.0, 0.37, 0.5, 0.999, 1.1] {
             let n = 20000;
