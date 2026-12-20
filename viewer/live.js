@@ -227,6 +227,8 @@
     // Exact: the programmed deformations as an exact map applied first (server: lattice-deform's
     // exact::ProcMap), the lattice second, spanning the box of the body as they deform it.
     exact: false, cmp: null,
+    // jamnut's operations (buildJamUI): on, and each op's parameters (reset when the box changes).
+    jam: { on: false, ops: null, box: '' },
     offsets: null, sel: new Set(), influence: 0, falloff: 'smooth', metric: 'steps', limit: 'none', gmode: 'move',
     tol: 0.01, auto: true, lattice: true, edges: true, ghost: false, preview: false,
     version: 0, result: null, resultVersion: -1, inFlight: null, pending: false,
@@ -557,6 +559,11 @@
     previewDirty = true;
   }
   function updatePreview() {
+    if (jamActive()) {
+      const P = preview.pts, Q = new Float64Array(P.length);
+      for (let i = 0; i < P.length; i += 3) { const q = jamApply([P[i], P[i + 1], P[i + 2]]); Q[i] = q[0]; Q[i + 1] = q[1]; Q[i + 2] = q[2]; }
+      preview.set(Q); return;
+    }
     const C = ctrl(), { idx, w, K, N } = previewW, Q = new Float64Array(N * 3);
     for (let v = 0, o = 0; v < N; v++) {
       let x = 0, y = 0, z = 0;
@@ -695,7 +702,7 @@
     return best;
   }
   function hitPoint(m) {
-    if (!S.lattice) return -1;
+    if (!S.lattice || jamActive()) return -1;
     const C = ctrl(); let best = -1, bd = 10, bz = Infinity;
     for (let n = 0; n < nPts(); n++) {
       const s = project([C[3 * n], C[3 * n + 1], C[3 * n + 2]]), d = Math.hypot(s[0] - m[0], s[1] - m[1]);
@@ -863,7 +870,7 @@
 
   // Lattice points whose projection lies inside the screen rectangle (a, b), in front of the eye.
   function boxPoints(a, b) {
-    if (!S.lattice) return [];
+    if (!S.lattice || jamActive()) return [];
     const C = ctrl(), [x0, x1] = [Math.min(a[0], b[0]), Math.max(a[0], b[0])], [y0, y1] = [Math.min(a[1], b[1]), Math.max(a[1], b[1])], out = [];
     for (let n = 0; n < nPts(); n++) {
       const s = project([C[3 * n], C[3 * n + 1], C[3 * n + 2]]);
@@ -944,6 +951,156 @@
     changed(false);
   }
 
+  // ---------------- jamnut's operations ----------------
+  // His Twist, Taper and Bend Body features, with his parameters (server: solidcore_ops::twist,
+  // taper, bend). When on, they run instead of ours, the lattice and the bones, top to bottom.
+  // The preview here is his maps applied to the mesh points; the server's result replaces it.
+  const unitAx = (a) => [0, 1, 2].map((i) => (i === a ? 1 : 0));
+  function jamDefaults() {
+    const b = S.box, c = [0, 1, 2].map((i) => (b.min[i] + b.max[i]) / 2), ext = (i) => b.max[i] - b.min[i];
+    const long = [2, 0, 1].reduce((m, i) => (ext(i) > ext(m) + 1e-9 ? i : m), 2); // ties prefer Z
+    const ac = (a) => c.map((x, i) => (i === a ? b.min[a] : x)); // the axis through the box centre, from its low end
+    // Bend: the neutral plane through the centre square to a short axis, the bend axis along the
+    // third, R so the long side turns by 90°.
+    const others = [0, 1, 2].filter((i) => i !== long), nn = others[0], ax = others[1], R = ext(long) / (Math.PI / 2);
+    const bo = c.slice(); bo[nn] += R;
+    return {
+      twist: { on: true, axis: long, origin: ac(long), start: 0, length: ext(long), angle: 90, cont: ['g0', 'g0'], formula: '' },
+      taper: { on: false, axis: long, origin: ac(long), start: 0, length: ext(long), scale: 0.5, dir: -1, cont: ['g0', 'g0'], formula: '' },
+      bend: { on: false, axis: ax, origin: bo, nn, np: c[nn] },
+    };
+  }
+  const JAM_KINDS = ['twist', 'taper', 'bend'];
+  // A profile law as a JS function of u: his eased polynomials, or the formula (sin, cos, tan of
+  // degrees, as in his feature). null if the formula does not read.
+  const EASED = { g0g0: [0, 1], g1g0: [0, 0, 1], g0g1: [0, 2, -1], g1g1: [0, 0, 3, -2], g2g0: [0, 0, 0, 1], g0g2: [0, 3, -3, 1],
+    g2g1: [0, 0, 0, 4, -3], g1g2: [0, 0, 6, -8, 3], g2g2: [0, 0, 0, 10, -15, 6] };
+  function jamLaw(o) {
+    const f = (o.formula || '').trim();
+    if (!f) { const c = EASED[o.cont[0] + o.cont[1]]; return (u) => c.reduceRight((acc, ci) => acc * u + ci, 0); }
+    if (!/^[\s\d.eE+\-*/^(),a-z0-9_]*$/i.test(f)) return null;
+    const names = f.match(/[a-z_][a-z0-9_]*/gi) || [];
+    const ok = new Set(['u', 'pi', 'sin', 'cos', 'tan', 'exp', 'ln', 'log10', 'sqrt', 'sinh', 'cosh', 'tanh', 'atan', 'asinh', 'pow']);
+    if (names.some((n) => !ok.has(n) && !/^e\d*$/i.test(n))) return null;
+    try {
+      const D = Math.PI / 180;
+      const fn = new Function('u', 'pi', 'sin', 'cos', 'tan', 'exp', 'ln', 'log10', 'sqrt', 'sinh', 'cosh', 'tanh', 'atan', 'asinh', 'pow',
+        `return (${f.replace(/\^/g, '**')});`);
+      const g = (u) => fn(u, Math.PI, (x) => Math.sin(x * D), (x) => Math.cos(x * D), (x) => Math.tan(x * D), Math.exp, Math.log, Math.log10,
+        Math.sqrt, Math.sinh, Math.cosh, Math.tanh, Math.atan, Math.asinh, Math.pow);
+      return Number.isFinite(g(0.5)) ? g : null;
+    } catch (err) { return null; }
+  }
+  function jamApply(p) {
+    let q = p.slice();
+    for (const k of JAM_KINDS) {
+      const o = S.jam.ops[k];
+      if (!o.on) continue;
+      if (k === 'bend') {
+        const a = unitAx(o.axis), n0 = unitAx(o.nn);
+        if (o.axis === o.nn) continue;
+        const dAx = o.origin[o.nn] - o.np, R = Math.abs(dAx); if (R < 1e-9) continue;
+        const n = scl(n0, Math.sign(dAx)), org = o.origin.slice(); org[o.nn] = o.np;
+        const t = cross(n, a), r = sub(q, org), s = dot(t, r), d = dot(n, r), w = dot(a, r);
+        const phi = s / R, rho = R - d;
+        q = add(add(add(org, scl(t, rho * Math.sin(phi))), scl(n, R - rho * Math.cos(phi))), scl(a, w));
+        continue;
+      }
+      const law = jamLaw(o); if (!law || !(o.length > 0)) continue;
+      const a = o.axis, start = o.origin.slice(); start[a] += o.start;
+      const u = Math.min(1, Math.max(0, (q[a] - start[a]) / o.length)), f = law(u);
+      const i = (a + 1) % 3, j = (a + 2) % 3, x = q[i] - start[i], y = q[j] - start[j];
+      if (k === 'twist') {
+        const ang = o.angle * f * Math.PI / 180, cs = Math.cos(ang), sn = Math.sin(ang);
+        q[i] = start[i] + cs * x - sn * y; q[j] = start[j] + sn * x + cs * y;
+      } else {
+        const s = 1 + (o.scale - 1) * f;
+        if (o.dir < 0 || o.dir === i) q[i] = start[i] + s * x;
+        if (o.dir < 0 || o.dir === j) q[j] = start[j] + s * y;
+      }
+    }
+    return q;
+  }
+  const jamActive = () => S.jam.on && JAM_KINDS.some((k) => S.jam.ops[k].on);
+  function jamOps() { // the request's ops
+    return JAM_KINDS.filter((k) => S.jam.ops[k].on).map((k) => {
+      const o = S.jam.ops[k];
+      if (k === 'bend') return { kind: k, axis: unitAx(o.axis), origin: o.origin, neutralNormal: unitAx(o.nn), neutralPoint: o.origin.map((x, i) => (i === o.nn ? o.np : x)) };
+      const r = { kind: k, axis: unitAx(o.axis), origin: o.origin, start: o.start, length: o.length, cont: o.cont, formula: o.formula };
+      if (k === 'twist') r.angle = o.angle; else { r.scale = o.scale; r.direction = o.dir < 0 ? null : unitAx(o.dir); }
+      return r;
+    });
+  }
+  function jamSummary() {
+    return JAM_KINDS.filter((k) => S.jam.ops[k].on).map((k) => {
+      const o = S.jam.ops[k], prof = o.formula ? ` f=${o.formula}` : o.cont && o.cont.join('') !== 'g0g0' ? ` ${o.cont.join('/')}` : '';
+      if (k === 'twist') return `twist about ${AXN[o.axis]} ${o.angle}°${prof}`;
+      if (k === 'taper') return `taper along ${AXN[o.axis]} ×${o.scale}${o.dir >= 0 ? ` (${AXN[o.dir]} only)` : ''}${prof}`;
+      return `bend about ${AXN[o.axis]} R ${Math.abs(o.origin[o.nn] - o.np).toFixed(1)}`;
+    }).join(' + ');
+  }
+  function buildJamUI() {
+    const el = $('jam'), J = S.jam; el.innerHTML = '';
+    const head = document.createElement('div');
+    head.innerHTML = `<label class="row"><input type="checkbox" id="jamOn" ${J.on ? 'checked' : ''}> Run jamnut's operations</label>
+      <div class="hint">Instead of ours, the lattice and the bones. Applied top to bottom. Lengths in mm, from the axis origin.</div>`;
+    el.appendChild(head);
+    head.querySelector('#jamOn').onchange = (e) => { J.on = e.target.checked; buildJamUI(); buildMapsUI(); changed(true); };
+    const axSel = (v, opts = AXN.map((n, i) => [i, n])) => `<select>${opts.map(([i, n]) => `<option value="${i}" ${i === v ? 'selected' : ''}>${n}</option>`).join('')}</select>`;
+    const contSel = (v) => `<select>${['g0', 'g1', 'g2'].map((g) => `<option ${g === v ? 'selected' : ''}>${g}</option>`).join('')}</select>`;
+    const num = (v) => `<input type="number" step="any" value="${+Number(v).toFixed(4)}">`;
+    for (const k of JAM_KINDS) {
+      const o = J.ops[k], grp = document.createElement('div');
+      grp.className = 'mapgrp jgrp' + (o.on && J.on ? '' : ' off');
+      const rows = [`<div class="jrow jhead"><label><input type="checkbox" data-f="on" ${o.on ? 'checked' : ''}> <b>${k[0].toUpperCase() + k.slice(1)} Body</b></label></div>`];
+      const row = (lbl, html, f, tip = '') => rows.push(`<div class="jrow" data-f="${f}" title="${tip}"><span>${lbl}</span><div class="jin">${html}</div></div>`);
+      if (k === 'bend') {
+        row('Axis along', axSel(o.axis), 'axis', 'The bend axis direction');
+        row('Axis through', o.origin.map(num).join(''), 'origin', 'A point of the bend axis line (x, y, z)');
+        row('Neutral ⟂', axSel(o.nn), 'nn', 'The neutral plane\'s normal: lengths on this plane are kept. It must be square to the axis.');
+        row('Neutral at', num(o.np), 'np', 'Where the neutral plane crosses its normal axis');
+        const R = Math.abs(o.origin[o.nn] - o.np);
+        rows.push(`<div class="hint jhint">Radius ${R.toFixed(2)} mm (the axis's distance from the plane); it bends towards the axis. The line of the plane nearest the axis stays put.</div>`);
+      } else {
+        row('Axis along', axSel(o.axis), 'axis');
+        row('Axis origin', o.origin.map(num).join(''), 'origin', 'The axis line\'s own origin (x, y, z)');
+        row('Start', num(o.start), 'start', 'Where it starts, along the axis from its origin');
+        row('Length', num(o.length), 'length', 'How far along the axis it runs');
+        if (k === 'twist') row('Angle °', num(o.angle), 'angle', 'The angle the end turns by, right-handed about the axis');
+        else {
+          row('Scale', num(o.scale), 'scale', 'The end slice\'s size as a ratio of the start slice\'s');
+          row('Direction', axSel(o.dir, [[-1, 'both ways'], ...AXN.map((n, i) => [i, `${n} only`])]), 'dir', 'Scale one way across the axis only, for a wedge');
+        }
+        row('Ends', contSel(o.cont[0]) + contSel(o.cont[1]), 'cont', 'How smoothly it starts and ends: g0 even (creases), g1 tangent, g2 curvature. A formula sets these aside.');
+        const bad = o.formula && !jamLaw(o);
+        row('Formula', `<input type="text" placeholder="in u, e.g. (2*u - 1)^3" value="${esc(o.formula)}"${bad ? ' style="border-color:var(--bad)"' : ''}>`, 'formula',
+          `In u (0 at the start, 1 at the end): the share of the ${k === 'twist' ? 'angle' : 'change to the scale'}. sin, cos, tan take degrees.`);
+      }
+      grp.innerHTML = rows.join('');
+      const set = (f, inputs) => {
+        const v = inputs.map((x) => x.value);
+        if (f === 'on') o.on = inputs[0].checked;
+        else if (f === 'axis' || f === 'nn' || f === 'dir') o[f] = Number(v[0]);
+        else if (f === 'origin') o.origin = v.map(Number);
+        else if (f === 'cont') o.cont = v;
+        else if (f === 'formula') o.formula = v[0].trim();
+        else o[f] = Number(v[0]);
+        if (f !== 'on' && !o.on) o.on = true;
+        if (!J.on) J.on = true;
+        buildJamUI(); buildMapsUI(); changed(true);
+      };
+      grp.querySelectorAll('[data-f]').forEach((r) => {
+        const f = r.dataset.f, inputs = r.tagName === 'INPUT' ? [r] : [...r.querySelectorAll('input, select')];
+        inputs.forEach((x) => { x.onchange = () => set(f, inputs); });
+      });
+      el.appendChild(grp);
+    }
+    const reset = document.createElement('div'); reset.className = 'btns';
+    reset.innerHTML = '<button>Reset to this body</button>';
+    reset.firstChild.onclick = () => { const on = S.jam.on; S.jam.ops = jamDefaults(); S.jam.on = on; buildJamUI(); changed(true); };
+    el.appendChild(reset);
+  }
+
   // ---------------- certification ----------------
   // `final`: the change is complete (slider released, drag ended) → certify if automatic.
   function changed(final) {
@@ -960,7 +1117,7 @@
     try {
       const r = await fetch('/api/deform', { method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ body: body.name, tol: S.tol, counts: S.counts, knots: S.knots, points: Array.from(ctrl()),
-          ...(S.exact ? { exact: { ops: procOps(), profile: S.profile }, latticeBox: { min: cage.min, max: cage.max } } : {}) }) });
+          ...(jamActive() ? { jamnut: { ops: jamOps() } } : S.exact ? { exact: { ops: procOps(), profile: S.profile }, latticeBox: { min: cage.min, max: cage.max } } : {}) }) });
       res = await r.json();
     } catch (err) { res = { error: String(err) }; }
     S.inFlight = null;
@@ -995,7 +1152,8 @@
     const parts = [...gl, ...progs, ...prof];
     const maps = parts.length ? parts.join(' + ') : 'no programmed deformation';
     const bones = S.bones ? (posed() ? ' + bone pose' : ' + bones (rest)') : '';
-    $('banner').innerHTML = `${esc(b.name)} · ${maps}${S.exact && progs.length ? ' (exact)' : ''}${bones}${lbl} — ${state}`;
+    if (jamActive()) { $('banner').innerHTML = `${esc(b.name)} · jamnut: ${esc(jamSummary())} — ${state}`; }
+    else $('banner').innerHTML = `${esc(b.name)} · ${maps}${S.exact && progs.length ? ' (exact)' : ''}${bones}${lbl} — ${state}`;
     const rows = [];
     if (!r) rows.push(['Status', S.inFlight ? 'computing…' : '–']);
     else {
@@ -1031,6 +1189,7 @@
 
   function buildMapsUI() {
     const el = $('maps'); el.innerHTML = '';
+    el.classList.toggle('jamoff', jamActive());
     for (const [k, m] of Object.entries(MAPS)) {
       const grp = document.createElement('div'); grp.className = 'mapgrp' + (S.maps.has(k) ? '' : ' off');
       const slider = (lbl, v) => `<div class="map"><span></span><span>${lbl}</span><input type="range" min="${m.min}" max="${m.max}" step="${m.step}" value="${v}"><input type="text" class="val" inputmode="decimal" value="${m.fmt(v)}" title="Type a value, Enter to apply"></div>`;
@@ -1219,6 +1378,8 @@
     S.ghostMesh = makeMesh(S.bodies[S.body].mesh, true);
     S.result = null; resultMesh = null;
     if (S.exact) recage(); else computePreviewWeights();
+    if (!S.jam.ops || S.jam.box !== JSON.stringify(S.box)) { S.jam.ops = jamDefaults(); S.jam.box = JSON.stringify(S.box); }
+    buildJamUI();
   }
 
   ['countX', 'countY', 'countZ'].forEach((id, a) => {
@@ -1315,7 +1476,7 @@
     }
     if (S.ghost && S.ghostMesh) drawTri(S.ghostMesh, vp, e);
     const C = ctrl();
-    if (S.lattice) {
+    if (S.lattice && !jamActive()) {
       const segs = [], [cx, cy, cz] = S.counts;
       const P = (n) => segs.push(C[3 * n], C[3 * n + 1], C[3 * n + 2]);
       for (let i = 0; i < cx; i++) for (let j = 0; j < cy; j++) for (let k = 0; k < cz; k++) {
@@ -1400,7 +1561,7 @@
       }
     }
     // Influenced points (weight as fill), selected points ringed.
-    if (S.lattice) for (let n = 0; n < nPts(); n++) {
+    if (S.lattice && !jamActive()) for (let n = 0; n < nPts(); n++) {
       const w = weights[n]; if (!w) continue;
       const s = project([C[3 * n], C[3 * n + 1], C[3 * n + 2]]);
       octx.beginPath(); octx.arc(s[0], s[1], S.sel.has(n) ? 7 : 3 + 3 * w, 0, 2 * Math.PI);
@@ -1453,6 +1614,14 @@
   window.__latticeRequest = () => ({ body: S.bodies[S.body].name, tol: S.tol, counts: S.counts, knots: S.knots, points: Array.from(ctrl()) });
 
   // ---------------- boot ----------------
+  // The panel's sections fold; which are open is kept between visits.
+  (() => {
+    let st = {}; try { st = JSON.parse(localStorage.getItem('panelSections') || '{}'); } catch (err) { st = {}; }
+    document.querySelectorAll('details.sec').forEach((d) => {
+      if (d.dataset.k in st) d.open = !!st[d.dataset.k];
+      d.addEventListener('toggle', () => { st[d.dataset.k] = d.open; try { localStorage.setItem('panelSections', JSON.stringify(st)); } catch (err) { /* private mode */ } });
+    });
+  })();
   fetch('/api/bodies').then((r) => r.json()).then((d) => {
     S.bodies = d.bodies; S.box = d.bodies[S.body].box || d.box; S.counts = (d.bodies[S.body].counts || S.counts).slice(); showCounts();
     rebuildLattice(); loadBody(); buildBodiesUI(); buildMapsUI(); selInfo(); resize(); fit(); status();

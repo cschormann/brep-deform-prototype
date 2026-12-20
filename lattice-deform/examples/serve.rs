@@ -7,6 +7,9 @@
 //! - `POST /api/deform` `{body, tol, counts | count, points}` (control points, flat, index
 //!   `(i*ny + j)*nz + k`) → `{info, mesh}`; `mesh` is null when the deform is refused. A
 //!   certified result is kept for export: `info.resultId`.
+//!   With `exact` the programmed deformations run first as an exact map; with `jamnut`
+//!   (`{ops}`, see `jamnut_deform`) jamnut's Twist, Taper and Bend Body operations run instead
+//!   of both, with his parameters.
 //! - `POST /api/import` `{name, text}` (a STEP file's text) → `{added, failures}`; each solid
 //!   read becomes a body of `/api/bodies`, named `⇪ <file>` (`#n` when the file holds several).
 //! - `POST /api/remove` `{name}` → `{removed}`: drops an imported body (built-in ones stay).
@@ -24,7 +27,7 @@ use lattice_deform::exact::{exact_deform, ExactThenLattice, Profile, ProcMap};
 use lattice_deform::{lattice_deform, Knots, LatticeMap, Route};
 use solidcore::deform::Box3;
 use serde_json::{json, Value};
-use solidcore::deform::DeformOptions;
+use solidcore::deform::{Continuity, DeformOptions, Law};
 use solidcore::geom::vector3d::Point3;
 use solidcore::kernel::{Kernel, KernelOptions};
 use solidcore::mass::integrator::properties::brep_volume_default;
@@ -408,7 +411,11 @@ fn api_deform(req: &Value) -> Result<Value, String> {
     stage("copy + volume", &mut stages);
     let t = Instant::now();
     let opts = DeformOptions { tolerance: tol, faces: None };
-    let res = if exact.is_object() {
+    let jam = &req["jamnut"];
+    let res: Result<(Brep, &'static str), String> = if jam.is_object() {
+        info_map = "jamnut's ops";
+        jamnut_deform(&mut k, name, build, jam, tol).map(|b| (b, "jamnut's ops + certified"))
+    } else if exact.is_object() {
         let pr = &exact["profile"];
         let prof = Profile::from_sliders(
             pr["start"].as_f64().unwrap_or(0.0),
@@ -435,8 +442,10 @@ fn api_deform(req: &Value) -> Result<Value, String> {
             let map = ExactThenLattice { proc, lattice: (!identity_lattice).then_some(lattice) };
             exact_deform(&mut k, &src, &map, region, &opts).map(|b| (b, Route::Refit))
         }
+        .map(route_name)
+        .map_err(e)
     } else {
-        lattice_deform(&mut k, &src, &lattice, &opts)
+        lattice_deform(&mut k, &src, &lattice, &opts).map(route_name).map_err(e)
     };
     let ms = t.elapsed().as_millis() as u64;
     stage("deform", &mut stages);
@@ -444,15 +453,12 @@ fn api_deform(req: &Value) -> Result<Value, String> {
     let mesh = match res {
         Err(x) => {
             info["status"] = json!("refused");
-            info["error"] = json!(e(x));
+            info["error"] = json!(x);
             Value::Null
         }
         Ok((mut out, route)) => {
             info["status"] = json!("ok");
-            info["route"] = json!(match route {
-                Route::Affine => "affine (exact transform)",
-                Route::Refit => "refit + certified",
-            });
+            info["route"] = json!(route);
             info["volumeAfter"] = json!(round(brep_volume_default(&k, &mut out, 1e-6).unwrap_or(f64::NAN)));
             stage("volume after", &mut stages);
             info["facesAfter"] = surface_kinds(&out);
@@ -499,6 +505,258 @@ fn api_deform(req: &Value) -> Result<Value, String> {
     stage("mesh", &mut stages);
     eprintln!("deform {name} tol {tol:e} counts {nx}×{ny}×{nz}: {} in {ms} ms (request {} ms: {stages:?})", info["status"], t_all.elapsed().as_millis());
     Ok(json!({ "info": info, "mesh": mesh }))
+}
+
+fn route_name((b, r): (Brep, Route)) -> (Brep, &'static str) {
+    (b, match r {
+        Route::Affine => "affine (exact transform)",
+        Route::Refit => "refit + certified",
+    })
+}
+
+// ---- jamnut's operations: Twist Body, Taper Body, Bend Body ------------------------------------
+
+/// `body` run through jamnut's operations (`solidcore_ops::{twist, taper, bend}`) in the order
+/// given, each as his SolidCraft feature calls it: `jam.ops` is a list of
+/// - `{kind: "twist", axis, origin, start, length, angle (deg), cont: [g0|g1|g2; 2], formula}`
+/// - `{kind: "taper", axis, origin, start, length, scale, direction (or null), cont, formula}`
+/// - `{kind: "bend", axis, origin, neutralNormal, neutralPoint}`: the axis line through `origin`
+///   along `axis`, and the neutral plane through `neutralPoint` square to `neutralNormal`.
+///
+/// For twist and taper the operation starts at `origin + start·axis`. A non-empty `formula` (in
+/// `u`, 0 at the start, 1 at the end) sets aside `cont`, as in his feature.
+fn jamnut_deform(k: &mut Kernel, name: &str, build: Builder, jam: &Value, tol: f64) -> Result<Brep, String> {
+    use solidcore_ops::body::Contract;
+    let ops = jam["ops"].as_array().ok_or("jamnut: missing ops")?;
+    if ops.is_empty() {
+        return Err("jamnut: no operation switched on".into());
+    }
+    let mut rec = with_body(name, build, |b| b.to_record().map(|(r, _)| r).map_err(e))?;
+    for o in ops {
+        let v3 = |key: &str| -> Result<[f64; 3], String> {
+            let a = o[key].as_array().filter(|a| a.len() == 3).ok_or(format!("jamnut: bad {key}"))?;
+            Ok([0, 1, 2].map(|i| a[i].as_f64().unwrap_or(f64::NAN)))
+        };
+        let num = |key: &str| o[key].as_f64().ok_or(format!("jamnut: bad {key}"));
+        let kind = o["kind"].as_str().unwrap_or("");
+        let profile = || -> Result<Law, String> {
+            match o["formula"].as_str().map(str::trim).filter(|f| !f.is_empty()) {
+                Some(f) => law_of(f).map_err(|m| format!("{kind}: the formula `{f}`: {m}")),
+                None => {
+                    let c = |i: usize| match o["cont"][i].as_str() {
+                        Some("g1") => Continuity::Tangent,
+                        Some("g2") => Continuity::Curvature,
+                        _ => Continuity::Position,
+                    };
+                    Ok(Law::eased(c(0), c(1)))
+                }
+            }
+        };
+        let start_point = || -> Result<[f64; 3], String> {
+            let (ax, org, s) = (unit3(v3("axis")?).ok_or("jamnut: zero axis")?, v3("origin")?, num("start")?);
+            Ok([0, 1, 2].map(|i| org[i] + s * ax[i]))
+        };
+        rec = match kind {
+            "twist" => {
+                use solidcore_ops::twist::{twist_body, TwistOptions};
+                let opts = TwistOptions {
+                    origin: start_point()?,
+                    axis: v3("axis")?,
+                    length: num("length")?,
+                    angle: num("angle")?.to_radians(),
+                    profile: profile()?,
+                    tolerance: tol,
+                };
+                twist_body(&rec, &opts, Contract::Proved).map_err(|x| format!("twist: {}", e(x)))?
+            }
+            "taper" => {
+                use solidcore_ops::taper::{taper_body, TaperOptions};
+                let direction = if o["direction"].is_array() { Some(v3("direction")?) } else { None };
+                let opts = TaperOptions {
+                    origin: start_point()?,
+                    axis: v3("axis")?,
+                    direction,
+                    length: num("length")?,
+                    scale: num("scale")?,
+                    profile: profile()?,
+                    tolerance: tol,
+                };
+                taper_body(&rec, &opts, Contract::Proved).map_err(|x| format!("taper: {}", e(x)))?
+            }
+            "bend" => {
+                use solidcore_ops::bend::{bend_body, BendOptions, Neutral};
+                let neutral = Neutral::Plane { origin: v3("neutralPoint")?, normal: v3("neutralNormal")? };
+                let opts = BendOptions::round_axis(v3("origin")?, v3("axis")?, neutral, tol).map_err(|x| format!("bend: {}", e(x)))?;
+                bend_body(&rec, &opts, Contract::Proved).map_err(|x| format!("bend: {}", e(x)))?
+            }
+            other => return Err(format!("jamnut: unknown operation `{other}`")),
+        };
+    }
+    let (body, _) = Body::from_record(&rec, true).map_err(e)?;
+    let out = solidcore::topology::brep::p3::brep_copy(k, &body.kernel()).map_err(e);
+    out
+}
+
+fn unit3(v: [f64; 3]) -> Option<[f64; 3]> {
+    let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    (l.is_finite() && l > 1e-12).then(|| v.map(|c| c / l))
+}
+
+/// A profile formula in `u` as a [`Law`], read as jamnut's Twist and Taper features read theirs
+/// (`expr::twist_law` in his app), without parameters or units: numbers, `u`, `pi`, `+ - * / ^`,
+/// brackets, and the smooth functions `sin cos tan` (of degrees, as a bare number is there),
+/// `exp ln log10 sqrt sinh cosh tanh atan asinh` and `pow(a, b)`. `atan` gives radians.
+fn law_of(s: &str) -> Result<Law, String> {
+    #[derive(Clone, Debug, PartialEq)]
+    enum T {
+        Num(f64),
+        Id(String),
+        Op(char),
+    }
+    let mut toks = Vec::new();
+    let cs: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    while i < cs.len() {
+        let c = cs[i];
+        if c.is_whitespace() {
+            i += 1;
+        } else if c.is_ascii_digit() || c == '.' {
+            let j = i;
+            while i < cs.len() && (cs[i].is_ascii_digit() || cs[i] == '.' || ((cs[i] == 'e' || cs[i] == 'E') && i + 1 < cs.len() && (cs[i + 1].is_ascii_digit() || cs[i + 1] == '-' || cs[i + 1] == '+')) || ((cs[i] == '-' || cs[i] == '+') && i > j && (cs[i - 1] == 'e' || cs[i - 1] == 'E'))) {
+                i += 1;
+            }
+            let t: String = cs[j..i].iter().collect();
+            toks.push(T::Num(t.parse().map_err(|_| format!("bad number `{t}`"))?));
+        } else if c.is_alphabetic() || c == '_' {
+            let j = i;
+            while i < cs.len() && (cs[i].is_alphanumeric() || cs[i] == '_') {
+                i += 1;
+            }
+            toks.push(T::Id(cs[j..i].iter().collect()));
+        } else if "+-*/^(),".contains(c) {
+            toks.push(T::Op(c));
+            i += 1;
+        } else {
+            return Err(format!("unexpected `{c}`"));
+        }
+    }
+    struct P {
+        t: Vec<T>,
+        i: usize,
+    }
+    impl P {
+        fn peek(&self) -> Option<&T> {
+            self.t.get(self.i)
+        }
+        fn eat(&mut self, c: char) -> bool {
+            if self.peek() == Some(&T::Op(c)) {
+                self.i += 1;
+                true
+            } else {
+                false
+            }
+        }
+        fn expr(&mut self) -> Result<Law, String> {
+            let mut a = self.term()?;
+            loop {
+                if self.eat('+') {
+                    a = a.plus(self.term()?);
+                } else if self.eat('-') {
+                    a = a.minus(self.term()?);
+                } else {
+                    return Ok(a);
+                }
+            }
+        }
+        fn term(&mut self) -> Result<Law, String> {
+            let mut a = self.unary()?;
+            loop {
+                if self.eat('*') {
+                    a = a.times(self.unary()?);
+                } else if self.eat('/') {
+                    a = a.over(self.unary()?);
+                } else {
+                    return Ok(a);
+                }
+            }
+        }
+        fn unary(&mut self) -> Result<Law, String> {
+            if self.eat('-') {
+                return Ok(self.unary()?.negated());
+            }
+            if self.eat('+') {
+                return self.unary();
+            }
+            let a = self.atom()?;
+            if self.eat('^') {
+                let b = self.unary()?;
+                return power(a, b);
+            }
+            Ok(a)
+        }
+        fn atom(&mut self) -> Result<Law, String> {
+            match self.peek().cloned() {
+                Some(T::Num(x)) => {
+                    self.i += 1;
+                    Ok(Law::constant(x))
+                }
+                Some(T::Op('(')) => {
+                    self.i += 1;
+                    let a = self.expr()?;
+                    if !self.eat(')') {
+                        return Err("missing `)`".into());
+                    }
+                    Ok(a)
+                }
+                Some(T::Id(id)) => {
+                    self.i += 1;
+                    match id.as_str() {
+                        "u" => return Ok(Law::var()),
+                        "pi" | "PI" => return Ok(Law::constant(std::f64::consts::PI)),
+                        _ => {}
+                    }
+                    if !self.eat('(') {
+                        return Err(format!("unknown name `{id}` (only `u`, `pi` and functions)"));
+                    }
+                    let a = self.expr()?;
+                    let b = if self.eat(',') { Some(self.expr()?) } else { None };
+                    if !self.eat(')') {
+                        return Err("missing `)`".into());
+                    }
+                    let deg = |a: Law| a.times(Law::constant(std::f64::consts::PI / 180.0));
+                    let r = match (id.as_str(), b) {
+                        ("pow", Some(b)) => return power(a, b),
+                        ("sin" | "cos" | "tan", None) => deg(a).apply(&id),
+                        ("log10", None) => Some(a.apply("ln").expect("ln").over(Law::constant(std::f64::consts::LN_10))),
+                        ("exp" | "ln" | "sqrt" | "sinh" | "cosh" | "tanh" | "atan" | "asinh", None) => a.apply(&id),
+                        _ => None,
+                    };
+                    r.ok_or(format!("unknown function `{id}`"))
+                }
+                other => Err(format!("unexpected {}", other.map_or("end".to_string(), |t| format!("{t:?}")))),
+            }
+        }
+    }
+    fn power(a: Law, b: Law) -> Result<Law, String> {
+        let at = |u: f64| b.value(u).unwrap_or(f64::NAN);
+        let c = at(0.0);
+        if !(c.is_finite() && at(0.37) == c && at(1.0) == c) {
+            return Err("an exponent must be a number".into());
+        }
+        Ok(if c.fract() == 0.0 && c.abs() < 64.0 { a.powi(c as i32) } else { a.powf(c) })
+    }
+    let mut p = P { t: toks, i: 0 };
+    let law = p.expr()?;
+    if p.i < p.t.len() {
+        return Err("unexpected input after the formula".into());
+    }
+    if !law.is_shallow() {
+        return Err("nested too deeply".into());
+    }
+    if let Some(u) = law.first_rough(0.0, 1.0) {
+        return Err(format!("not defined or not smooth near u = {u:.3}: from u = 0 to 1 it needs a value and three derivatives"));
+    }
+    Ok(law)
 }
 
 // ---- STEP import, STEP / STL export ----------------------------------------------------------------

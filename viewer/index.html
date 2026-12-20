@@ -52,6 +52,21 @@
   #nodata { padding:40px; max-width:640px; }
   .spin { display:inline-block; width:10px; height:10px; border:2px solid currentColor; border-right-color:transparent; border-radius:50%; animation:sp .8s linear infinite; vertical-align:-1px; margin-right:4px; }
   @keyframes sp { to { transform:rotate(360deg); } }
+  details.sec { border-top:1px solid var(--line); margin-top:8px; }
+  details.sec > summary { list-style:none; cursor:pointer; user-select:none; font-size:11px; text-transform:uppercase; letter-spacing:.06em; color:var(--muted); padding:8px 0 6px; }
+  details.sec > summary::-webkit-details-marker { display:none; }
+  details.sec > summary::before { content:'▸'; display:inline-block; width:10px; transition:transform .12s; }
+  details.sec[open] > summary::before { transform:rotate(90deg); }
+  details.sec > summary:hover { color:var(--ink); }
+  details.sec > summary .note { text-transform:none; letter-spacing:0; margin-left:4px; }
+  #maps.jamoff { opacity:.4; }
+  .jgrp { border-top:1px dashed var(--line); padding:4px 0; }
+  .jrow { display:grid; grid-template-columns: 78px 1fr; align-items:center; gap:6px; padding:2px 0; }
+  .jrow.jhead { grid-template-columns: 1fr; }
+  .jin { display:flex; gap:3px; min-width:0; }
+  .jin input, .jin select { flex:1; min-width:0; font:12px ui-monospace, monospace; padding:2px 4px; border:1px solid var(--line); border-radius:5px; background:#fff; }
+  .jgrp.off .jrow:not(.jhead), .jgrp.off .jhint { opacity:.4; }
+  .jhint { margin:2px 0 2px 84px; }
 .pivs{display:flex;flex-wrap:wrap;gap:3px}.pivs button{padding:2px 6px;font-size:11px}
 </style>
 </head>
@@ -61,16 +76,19 @@
     <h1>Lattice Deform testbed</h1>
     <div class="sub">live · solidcore <code>deform_brep</code> + cubic B-spline lattice · <a href="static.html">static cases</a></div>
 
-    <h2>Body</h2>
+    <details class="sec" data-k="body" open><summary>Body</summary>
     <div class="list" id="bodies"></div>
     <div class="btns"><button id="importStep">Import STEP…</button></div>
     <input type="file" id="stepFile" accept=".step,.stp,.STEP,.STP" multiple hidden>
     <div class="hint" id="importMsg">Or drop .step files onto the view. Each solid becomes a body; the lattice is fitted to its box.</div>
-
-    <h2>Programmed deformations <span style="text-transform:none;letter-spacing:0">(applied top to bottom)</span></h2>
+    </details>
+    <details class="sec" data-k="ours" open><summary>Programmed deformations — ours <span class="note">(applied top to bottom)</span></summary>
     <div id="maps"></div>
-
-    <h2>Lattice</h2>
+    </details>
+    <details class="sec" data-k="jamnut" open><summary>Programmed deformations — jamnut's <span class="note">(his Twist, Taper, Bend Body)</span></summary>
+    <div id="jam"></div>
+    </details>
+    <details class="sec" data-k="lattice" open><summary>Lattice</summary>
     <div class="ctl"><span>Points X · Y · Z</span><div style="display:flex;gap:4px"><select id="countX"><option>4</option><option>5</option><option>6</option><option>7</option><option>8</option><option>9</option><option>10</option><option>11</option><option>12</option><option>13</option><option>14</option><option>15</option><option>16</option></select><select id="countY"><option>4</option><option>5</option><option>6</option><option>7</option><option>8</option><option>9</option><option>10</option><option>11</option><option>12</option><option>13</option><option>14</option><option>15</option><option>16</option></select><select id="countZ"><option>4</option><option>5</option><option>6</option><option>7</option><option>8</option><option>9</option><option>10</option><option>11</option><option>12</option><option>13</option><option>14</option><option>15</option><option>16</option></select></div><span></span></div>
     <div class="ctl"><span>Knots</span><select id="knots"><option value="clamped" selected>Clamped</option><option value="uniform">Uniform (equidistant)</option></select><span></span></div>
     <div class="ctl"><span>Gizmo</span><div class="seg" id="gmode"><button data-m="move" class="on" title="Move and rotate">Move</button><button data-m="scale">Scale <kbd>S</kbd></button></div><span></span></div>
@@ -80,33 +98,32 @@
     <div class="ctl"><span>Limit to</span><select id="limit"><option value="none" selected>Everywhere</option><option value="face">The selection's lattice face(s)</option><option value="x">Its layer across X</option><option value="y">Its layer across Y</option><option value="z">Its layer across Z</option></select><span></span></div>
     <div class="hint" id="selInfo">Click a lattice point to select it · ctrl/⌘-click toggles · shift-drag box-selects.</div>
     <div class="btns"><button id="clearSel">Deselect <kbd>Esc</kbd></button><button id="resetEdits">Reset point edits</button></div>
-
-    <div id="guidesSec" style="display:none">
-    <h2>Guides</h2>
+    </details>
+    <details class="sec" data-k="guides" open id="guidesSec" style="display:none"><summary>Guides</summary>
     <div class="hint">Click a guide line in the view (or here). Drag a pivot ◆ along it; its curl bends the part on the ticked side out of the sketch plane (+z for a positive angle). Alt-click the line to add a pivot, Delete removes the selected one. Turns past several pivots add up; branches ride along.</div>
     <div id="guides"></div>
-    </div>
-
-    <h2>Bones (FK)</h2>
+    </details>
+    <details class="sec" data-k="bones" open><summary>Bones (FK)</summary>
     <label class="row"><input type="checkbox" id="bones"> Bone chain along the long axis</label>
     <div class="hint">One joint per lattice layer through the grid centre. Click a joint, drag an arc to rotate its bone; the bones above follow.</div>
     <div class="btns"><button id="resetPose">Reset pose</button></div>
-
-    <h2>B-rep deform</h2>
+    </details>
+    <details class="sec" data-k="brep" open><summary>B-rep deform</summary>
     <div class="ctl"><span>Tolerance</span><select id="tol"><option value="0.01" selected>0.01 mm</option><option value="0.001">0.001 mm</option></select><span></span></div>
     <label class="row"><input type="checkbox" id="auto" checked> Certify automatically after each change</label>
     <div class="btns"><button class="primary" id="certify">Certify now <kbd style="color:inherit;border-color:currentColor">C</kbd></button></div>
-
-    <h2>Show</h2>
+    </details>
+    <details class="sec" data-k="show" open><summary>Show</summary>
     <label class="row"><input type="checkbox" id="showLattice" checked> Lattice <kbd>L</kbd></label>
     <label class="row"><input type="checkbox" id="showEdges" checked> B-rep edges <kbd>E</kbd></label>
     <label class="row"><input type="checkbox" id="showGhost"> Ghost of original <kbd>G</kbd></label>
     <label class="row"><input type="checkbox" id="showPreview"> FFD mesh preview instead of B-rep <kbd>P</kbd></label>
-
-    <h2>Result</h2>
+    </details>
+    <details class="sec" data-k="result" open><summary>Result</summary>
     <table class="info" id="info"></table>
     <div class="btns"><button id="exportStep">Export STEP</button><button id="exportStl">Export STL</button></div>
     <div class="hint" id="exportMsg">Exports the certified B-rep: STEP with its exact surfaces (for CAM), STL meshed to 0.01 mm.</div>
+    </details>
   </aside>
   <main>
     <canvas id="view"></canvas>
@@ -115,6 +132,6 @@
     <div id="legend">drag: orbit · right-drag: pan · wheel: zoom · <b>F</b>: fit · click point: select · ctrl-click: add · shift-drag: box select · gizmo arrows: move · arcs: rotate</div>
   </main>
 </div>
-<script src="live.js?v=31"></script>
+<script src="live.js?v=33"></script>
 </body>
 </html>
