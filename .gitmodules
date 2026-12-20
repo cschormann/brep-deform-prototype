@@ -1,0 +1,4 @@
+[submodule "vendor/solidcore"]
+	path = vendor/solidcore
+	url = https://github.com/cschormann/solidcore.git
+	branch = lattice-deform

@@ -1,5 +1,5 @@
-# Separate git repositories (solidcore mirror with the deform changes on its own branch; SolidCraft clone)
-/vendor/
+# vendor/solidcore is a submodule (the solidcore fork, branch lattice-deform); the SolidCraft clone stays local
+/vendor/solidcraft/
 
 # Generated: the static viewer's precomputed cases (lattice-deform/examples/export_viewer.rs rebuilds it)
 /viewer/data.js
