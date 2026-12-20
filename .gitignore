@@ -8,3 +8,7 @@
 target/
 .DS_Store
 .claude/settings.local.json
+
+# Private: kept locally, never published
+/docs/proposal-cage-deform.md
+/solidcraft-solidcore-lattice-deform-notes.md
