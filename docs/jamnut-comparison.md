@@ -117,7 +117,7 @@ the face counted as uncertifiable. The bend never builds a box that wide, so it 
 
 **jamnut's kernel (missing feature).** Upstream solidcore, and so jamnut's branch, returns
 `Uncertifiable` for any source face without a `PreparedSurface`, whatever the map. Blend support
-is our kernel's own addition (6af11a5: `PreparedSurface::of_blend_net` in `surface_map.rs`,
+is our kernel's own addition (0c9360e: `PreparedSurface::of_blend_net` in `surface_map.rs`,
 `blend_net_cost` and the head of `certify_surface_fit` in `brep.rs`).
 
 **What a merge does with it.** Both pieces merge without conflicts: `surface_map.rs` merges
@@ -139,7 +139,7 @@ Volumes match the runs on our kernel. So in a merged kernel:
 - **The lattice route certifies the variable fillet** once the blend support is in. Edge
   tolerances come out tighter than on our kernel (1.5e-4 to 4.7e-4 at 1e-3, against 1.05e-3).
   Times here are serial and 2–4× ours; the merge keeps `as_sync`.
-- **Twists of the blend still need our span-wise refinement** (b6d4558). On their kernel the
+- **Twists of the blend still need our span-wise refinement** (7ee317b). On their kernel the
   fillet face runs out of samples ("exceeded sample budget") for jamnut's twists and for our
   eased twist at 1e-3, which our kernel certifies. Their refinement doubles the whole grid, and
   our per-span refinement sits in the large `refit_surface` conflict. That conflict decides
@@ -151,7 +151,7 @@ Volumes match the runs on our kernel. So in a merged kernel:
 ## Trial merge
 
 jamnut's solidcore changes merged into ours, on branch `trial/jamnut-merge` of
-`vendor/solidcore` (commits 50c92f7, 474d992, db048a8, 1941366). `lattice-deform` has since been
+`vendor/solidcore` (commits e0c97d5, 0bf6cc2, 377cb20, 0f844c2). `lattice-deform` has since been
 fast-forwarded to it, so the testbed runs on the merged kernel (see "The merged kernel in the
 testbed" below). The merge is file by file: their base has the same deform files as upstream.
 
@@ -276,7 +276,7 @@ jamnut's kernel has no blend support, hence its fillet refusals.
 
 ## The merged kernel in the testbed
 
-`lattice-deform` in `vendor/solidcore` is fast-forwarded to the trial merge (1941366), and the
+`lattice-deform` in `vendor/solidcore` is fast-forwarded to the trial merge (0f844c2), and the
 live server is rebuilt on it. The testbed's own code is unchanged: its exact mode still runs
 **our** procedural map (`exact.rs`: taper, twist, shear and bend under one profile, optionally
 followed by the lattice), not jamnut's bend and twist operations. So it gets the merged
@@ -285,7 +285,7 @@ because his maps tell the kernel which faces they carry to exact or ruled surfac
 does not do that yet.
 
 Checked on the live server, the six built-in bodies, through `/api/deform`, against the same
-testbed built on the pre-merge kernel (b83fd4b):
+testbed built on the pre-merge kernel (2fb00ee):
 
 | | 0.01 mm | 0.001 mm |
 |---|---|---|
