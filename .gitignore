@@ -12,3 +12,4 @@ target/
 # Private: kept locally, never published
 /docs/proposal-cage-deform.md
 /solidcraft-solidcore-lattice-deform-notes.md
+scripts/robust_cases.json

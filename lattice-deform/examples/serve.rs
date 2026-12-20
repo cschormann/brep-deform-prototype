@@ -104,6 +104,45 @@ fn block_with_hole() -> Result<Body, String> {
 /// Cylinder (r 6, z 0..40, both caps filleted r 2) with a flat "wing" plate through it along x
 /// (span ±24, thickness 4, z 12..28): the plate's edges rounded r 1 and filleted r 2 to the
 /// cylinder in one blend.
+// ---- robustness bodies: each meets the maps where they are weakest ---------------------------------
+
+fn one(b: Option<Body>, what: &str) -> Result<Body, String> {
+    b.ok_or_else(|| format!("{what} gave no body"))
+}
+/// A cylinder lying along X (r 8, x −15…15, about the X axis): a range plane z = ±8 only
+/// touches its side, along a line.
+fn lying_cylinder() -> Result<Body, String> {
+    let b = make_cylinder([0.0, 0.0, -15.0], 8.0, 30.0).map_err(e)?;
+    b.transform(&[[0.0, 0.0, 1.0, 0.0], [0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]]).map_err(e)?;
+    Ok(b)
+}
+/// The block with its +X half cut down to z = 20: a range plane at 20 lies on the step's face.
+fn stepped_block() -> Result<Body, String> {
+    let cut = make_box([0.0, -11.0, 20.0], [11.0, 22.0, 21.0]).map_err(e)?;
+    one(boolean(block()?, cut, BooleanOp::Subtract).map_err(e)?, "step cut")
+}
+/// A quarter of a cylinder (r 12) with one edge on the Z axis: twisting about Z holds that edge.
+fn wedge_on_axis() -> Result<Body, String> {
+    let cyl = make_cylinder([0.0, 0.0, 0.0], 12.0, 40.0).map_err(e)?;
+    let quad = make_box([0.0, 0.0, -1.0], [13.0, 13.0, 42.0]).map_err(e)?;
+    one(boolean(cyl, quad, BooleanOp::Intersect).map_err(e)?, "wedge")
+}
+/// A tube about Z (r 10 outside, 4 inside): a twist about Z takes both sides onto themselves.
+fn tube() -> Result<Body, String> {
+    let hole = make_cylinder([0.0, 0.0, -1.0], 4.0, 42.0).map_err(e)?;
+    one(boolean(cylinder()?, hole, BooleanOp::Subtract).map_err(e)?, "tube")
+}
+/// A block 30 thick along X, for bends near the fold: material reaches the bend's centre at r 15.
+fn thick_block() -> Result<Body, String> {
+    make_box([-15.0, -10.0, 0.0], [30.0, 20.0, 40.0]).map_err(e)
+}
+/// The block at 1/100 and 100 times its size: results should scale with it.
+fn block_small() -> Result<Body, String> {
+    make_box([-0.1, -0.1, 0.0], [0.2, 0.2, 0.4]).map_err(e)
+}
+fn block_large() -> Result<Body, String> {
+    make_box([-1000.0, -1000.0, 0.0], [2000.0, 2000.0, 4000.0]).map_err(e)
+}
 fn cylinder_wings() -> Result<Body, String> {
     const R: f64 = 6.0;
     const SPAN: f64 = 24.0;
@@ -239,7 +278,7 @@ fn cached_body(k: &mut Kernel, name: &str, build: Builder) -> Result<Brep, Strin
     with_body(name, build, |body| solidcore::topology::brep::p3::brep_copy(k, &body.kernel()).map_err(e))
 }
 /// Name, builder and the box its cage is built around.
-const BODIES: [(&str, Builder, [f64; 3], [f64; 3]); 8] = [
+const BODIES: [(&str, Builder, [f64; 3], [f64; 3]); 15] = [
     ("Block", block, BOX_MIN, BOX_MAX),
     ("Cylinder", cylinder, BOX_MIN, BOX_MAX),
     ("Sphere", sphere, BOX_MIN, BOX_MAX),
@@ -248,6 +287,13 @@ const BODIES: [(&str, Builder, [f64; 3], [f64; 3]); 8] = [
     ("Block − hole", block_with_hole, BOX_MIN, BOX_MAX),
     ("Cylinder + wings", cylinder_wings, [-24.0, -6.0, 0.0], [24.0, 6.0, 40.0]),
     ("Bird slab", bird_slab, [-63.0, -34.0, -4.0], [63.0, 35.0, 4.0]),
+    ("Lying cylinder", lying_cylinder, [-15.0, -8.0, -8.0], [15.0, 8.0, 8.0]),
+    ("Stepped block", stepped_block, BOX_MIN, BOX_MAX),
+    ("Wedge on the axis", wedge_on_axis, [0.0, 0.0, 0.0], [12.0, 12.0, 40.0]),
+    ("Tube", tube, BOX_MIN, BOX_MAX),
+    ("Thick block", thick_block, [-15.0, -10.0, 0.0], [15.0, 10.0, 40.0]),
+    ("Block ×0.01", block_small, [-0.1, -0.1, 0.0], [0.1, 0.1, 0.4]),
+    ("Block ×100", block_large, [-1000.0, -1000.0, 0.0], [1000.0, 1000.0, 4000.0]),
 ];
 
 /// The lattice points per axis a body starts with: a thin slab wants many across its plane
@@ -462,8 +508,10 @@ fn api_deform(req: &Value) -> Result<Value, String> {
         if proc.is_identity() {
             lattice_deform(&mut k, &src, &lattice, &opts)
         } else {
-            let pad = |a: usize| ((box_max[a] - box_min[a]) * PAD).max(1e-3);
-            let region: Box3 = std::array::from_fn(|a| (box_min[a] - pad(a), box_max[a] + pad(a)));
+            // Folds matter only where the body is: its own box, a hair wider (the cage's padded
+            // box refused bends whose fold lay in the padding, outside the body).
+            let hair = 1e-3 * size.max(1e-3);
+            let region: Box3 = std::array::from_fn(|a| (blo[a] - hair, bhi[a] + hair));
             let map = ExactThenLattice { proc, lattice: (!identity_lattice).then_some(lattice) };
             exact_deform(&mut k, src_exact, &map, region, &opts).map(|b| (b, Route::Refit))
         }

@@ -16,6 +16,7 @@ become a deform feature for SolidCraft.
 | `lattice-deform/` | The space maps (cubic B-spline lattice; exact procedural map), the deform entry points, tests and examples |
 | `lattice-deform/examples/serve.rs` | The live testbed server: serves `viewer/` and runs the real deform on request |
 | `viewer/` | The browser testbed (lattice editing with gizmos, soft selection, bones, procedural deforms with a draggable range (held past its ends, as jamnut's are), jamnut's Twist, Taper and Bend Body with his parameters for comparison, STEP import and export) |
+| `scripts/robust_cases.py` | The robustness cases (tangent and coincident range planes, an edge on the axis, a coaxial tube, bends at the fold, one block at three scales) against a running testbed |
 | `vendor/solidcore/` | Git submodule: a fork of solidcore with the deform changes on branch `lattice-deform` |
 | `docs/` | Findings, results, test ladders and the comparison with jamnut's bend-twist branch |
 
