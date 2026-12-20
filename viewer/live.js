@@ -775,6 +775,8 @@
   canvas.addEventListener('pointerdown', (e) => {
     if (!S.offsets || !previewW) return;
     const m = mouse(e); try { canvas.setPointerCapture(e.pointerId); } catch (_) { /* synthetic events */ }
+    const jh = e.button === 0 && !e.shiftKey ? hitJam(m) : null;
+    if (jh) { drag = startJamDrag(jh, m); canvas.style.cursor = 'grabbing'; dirty = true; return; }
     const h = e.button === 0 ? hitGizmo(m) : null;
     if (h) {
       const C0 = ctrl(), o = pivot();
@@ -808,11 +810,12 @@
     if (!S.offsets || !previewW) return;
     const m = mouse(e);
     if (!drag) {
-      const h = hitGizmo(m), hv = h ? `${h.type}${h.axis}` : null;
+      const jh = hitJam(m), h = jh ? null : hitGizmo(m), hv = jh ? jamKey(jh) : h ? `${h.type}${h.axis}` : null;
       if (hv !== hover) { hover = hv; dirty = true; }
-      canvas.style.cursor = h || hitPivot(m) >= 0 ? 'grab' : hitGuide(m) >= 0 || hitJoint(m) >= 0 || hitPoint(m) >= 0 ? 'pointer' : 'default';
+      canvas.style.cursor = jh || h || hitPivot(m) >= 0 ? 'grab' : hitGuide(m) >= 0 || hitJoint(m) >= 0 || hitPoint(m) >= 0 ? 'pointer' : 'default';
       return;
     }
+    if (drag.kind === 'jam') { moveJam(drag, m); return; }
     if (drag.kind === 'gizmo') { applyGizmo(drag, m); return; }
     if (drag.kind === 'pivot') { // slide along the guide as drawn when the drag began
       const p = S.curls[drag.guide].pivots[drag.pivot];
@@ -842,6 +845,7 @@
     if (!S.offsets || !previewW) return;
     const d = drag; drag = null;
     if (!d) return;
+    if (d.kind === 'jam') { canvas.style.cursor = 'grab'; changed(true); return; }
     if (d.kind === 'gizmo' || d.kind === 'pivot') { changed(true); return; }
     if (d.kind === 'box' && d.moved) {
       S.joint = -1;
@@ -1039,11 +1043,80 @@
       return `bend about ${AXN[o.axis]} R ${Math.abs(o.origin[o.nn] - o.np).toFixed(1)}`;
     }).join(' + ');
   }
+  // Drag handles for jamnut's operations, in the body's undeformed space. For a twist or taper:
+  // the start and end (slide along the axis; dragging the start keeps the end where it is) and
+  // the axis (its origin, or anywhere on the axis line: moves the line across itself). For a
+  // bend: the axis (moves it across itself, so also changes the radius) and the neutral plane
+  // (slides along its normal). Each: {op, what, p (world point), shape, line (for 'axis')}.
+  function jamHandles() {
+    if (!jamActive()) return [];
+    const b = S.box, ext = (i) => b.max[i] - b.min[i], diag = Math.hypot(ext(0), ext(1), ext(2)), out = [];
+    for (const k of JAM_KINDS) {
+      const o = S.jam.ops[k];
+      if (!o.on) continue;
+      if (k === 'bend') {
+        if (o.axis === o.nn) continue;
+        const a = unitAx(o.axis), c = [0, 1, 2].map((i) => (b.min[i] + b.max[i]) / 2), pc = c.slice(); pc[o.nn] = o.np;
+        const ax0 = add(o.origin, scl(a, dot(a, sub(pc, o.origin)))), foot = ax0.slice(); foot[o.nn] = o.np;
+        out.push({ op: k, what: 'axis', p: ax0, shape: 'circle' }, { op: k, what: 'plane', p: foot, shape: 'diamond' });
+        continue;
+      }
+      const a = o.axis, d = unitAx(a), s0 = add(o.origin, scl(d, o.start)), s1 = add(s0, scl(d, o.length));
+      const lo = Math.min(b.min[a], o.origin[a], s0[a], s1[a]) - 0.12 * diag, hi = Math.max(b.max[a], o.origin[a], s0[a], s1[a]) + 0.12 * diag;
+      const line = [add(o.origin, scl(d, lo - o.origin[a])), add(o.origin, scl(d, hi - o.origin[a]))];
+      out.push({ op: k, what: 'start', p: s0, shape: 'square' }, { op: k, what: 'end', p: s1, shape: 'square' },
+        { op: k, what: 'axis', p: o.origin, shape: 'circle', line });
+    }
+    return out;
+  }
+  const jamKey = (h) => `jam:${h.op}:${h.what}`;
+  function hitJam(m) { // a handle within 10 px (the nearest), else an axis line within 5 px
+    const H = jamHandles();
+    let best = null, bd = 10;
+    for (const h of H) { const q = project(h.p); if (q[2] <= 0) continue; const dd = Math.hypot(q[0] - m[0], q[1] - m[1]); if (dd < bd) { bd = dd; best = h; } }
+    if (best) return best;
+    for (const h of H) if (h.line && h.line.every((p) => project(p)[2] > 0) && distToPoly(m, h.line.map(project)) < 5) return h;
+    return null;
+  }
+  const r01 = (x) => Math.round(x * 10) / 10;
+  function startJamDrag(h, m) {
+    const o = S.jam.ops[h.op], b = S.box, L = 0.25 * Math.hypot(b.max[0] - b.min[0], b.max[1] - b.min[1], b.max[2] - b.min[2]);
+    const sp = project(h.p), sv = (v) => { const q = project(add(h.p, scl(v, L))); return [q[0] - sp[0], q[1] - sp[1]]; };
+    const d = { kind: 'jam', h, m0: m, o0: JSON.parse(JSON.stringify(o)), L };
+    if (h.what === 'axis') { // across the axis: its two square directions
+      d.dims = [0, 1, 2].filter((i) => i !== o.axis); d.e = d.dims.map((i) => sv(unitAx(i)));
+    } else d.dir = sv(unitAx(h.what === 'plane' ? o.nn : o.axis));
+    return d;
+  }
+  function moveJam(d, m) {
+    const o = S.jam.ops[d.h.op], o0 = d.o0, dm = [m[0] - d.m0[0], m[1] - d.m0[1]];
+    let lbl;
+    if (d.h.what === 'axis') {
+      const [ei, ej] = d.e, det = ei[0] * ej[1] - ei[1] * ej[0];
+      if (Math.abs(det) < 1e-6) return; // the plane is seen edge on
+      const u = (dm[0] * ej[1] - dm[1] * ej[0]) / det, v = (ei[0] * dm[1] - ei[1] * dm[0]) / det;
+      o.origin = o0.origin.slice();
+      o.origin[d.dims[0]] = r01(o0.origin[d.dims[0]] + u * d.L); o.origin[d.dims[1]] = r01(o0.origin[d.dims[1]] + v * d.L);
+      if (d.h.op === 'bend' && Math.abs(o.origin[o.nn] - o.np) < 0.5) o.origin[o.nn] = o.np + (o0.origin[o.nn] >= o.np ? 0.5 : -0.5);
+      lbl = d.h.op === 'bend' ? `bend axis through (${o.origin.map((x) => +x.toFixed(1)).join(', ')}) · R ${Math.abs(o.origin[o.nn] - o.np).toFixed(1)}`
+        : `${d.h.op} axis origin (${o.origin.map((x) => +x.toFixed(1)).join(', ')})`;
+    } else {
+      const l2 = d.dir[0] ** 2 + d.dir[1] ** 2; if (l2 < 1) return; // the axis is seen end on
+      const t = (dm[0] * d.dir[0] + dm[1] * d.dir[1]) / l2 * d.L;
+      if (d.h.what === 'start') { const s = r01(Math.min(o0.start + t, o0.start + o0.length - 0.5)); o.length = r01(o0.length - (s - o0.start)); o.start = s; lbl = `${d.h.op} start ${o.start} mm · length ${o.length} mm`; }
+      else if (d.h.what === 'end') { o.length = r01(Math.max(0.5, o0.length + t)); lbl = `${d.h.op} length ${o.length} mm`; }
+      else { // the neutral plane, kept off the axis
+        let np = r01(o0.np + t); if (Math.abs(o.origin[o.nn] - np) < 0.5) np = o.origin[o.nn] + (o.origin[o.nn] >= o0.np ? -0.5 : 0.5);
+        o.np = np; lbl = `neutral plane at ${AXN[o.nn]} = ${o.np} · R ${Math.abs(o.origin[o.nn] - o.np).toFixed(1)}`;
+      }
+    }
+    d.label = lbl; buildJamUI(); changed(false);
+  }
   function buildJamUI() {
     const el = $('jam'), J = S.jam; el.innerHTML = '';
     const head = document.createElement('div');
     head.innerHTML = `<label class="row"><input type="checkbox" id="jamOn" ${J.on ? 'checked' : ''}> Run jamnut's operations</label>
-      <div class="hint">Instead of ours, the lattice and the bones. Applied top to bottom. Lengths in mm, from the axis origin. The view draws each axis, its start and end, and the bend's neutral plane where they are on the undeformed body.</div>`;
+      <div class="hint">Instead of ours, the lattice and the bones. Applied top to bottom. Lengths in mm, from the axis origin. The view draws each axis, its start and end, and the bend's neutral plane where they are on the undeformed body: drag a square along the axis, a circle or the axis line across it, the bend's diamond to move its neutral plane.</div>`;
     el.appendChild(head);
     head.querySelector('#jamOn').onchange = (e) => { J.on = e.target.checked; buildJamUI(); buildMapsUI(); changed(true); };
     const axSel = (v, opts = AXN.map((n, i) => [i, n])) => `<select>${opts.map(([i, n]) => `<option value="${i}" ${i === v ? 'selected' : ''}>${n}</option>`).join('')}</select>`;
@@ -1537,10 +1610,6 @@
       octx.fillStyle = 'rgba(255,255,255,0.88)'; octx.fillRect(q[0] + 7, q[1] - 15, w + 8, 16);
       octx.fillStyle = col; octx.fillText(text, q[0] + 11, q[1] - 3);
     };
-    const mark = (p, col, r = 4) => {
-      const q = project(p); if (q[2] <= 0) return;
-      octx.beginPath(); octx.arc(q[0], q[1], r, 0, 2 * Math.PI); octx.fillStyle = '#fff'; octx.fill(); octx.lineWidth = 2; octx.strokeStyle = col; octx.stroke();
-    };
     let ringScale = 1;
     for (const k of JAM_KINDS) {
       const o = S.jam.ops[k], col = JAM_COL[k];
@@ -1567,7 +1636,6 @@
         const ax0 = add(o.origin, scl(a, dot(a, sub(pc, o.origin))));
         path([at(ax0, a, -half(o.axis)), at(ax0, a, half(o.axis))], col, 2, [8, 5]);
         path([fl(0), ax0], col, 1.2, [2, 3]);
-        mark(ax0, col);
         label(at(ax0, a, half(o.axis)), `bend axis · R ${Math.abs(o.origin[o.nn] - o.np).toFixed(1)}`, col);
         continue;
       }
@@ -1575,7 +1643,7 @@
       // The axis line, over the box and both ends with some to spare.
       const lo = Math.min(b.min[a], O[a], s0[a], s1[a]) - 0.12 * diag, hi = Math.max(b.max[a], O[a], s0[a], s1[a]) + 0.12 * diag;
       path([at(O, d, lo - O[a]), at(O, d, hi - O[a])], col, 1.3, [7, 5]);
-      mark(O, col, 3); label(O, 'origin', col);
+      label(O, 'origin', col);
       path([s0, s1], col, 4);
       // A ring at the start and at the end, round the box's slice.
       const i = (a + 1) % 3, j = (a + 2) % 3, r = (0.5 * Math.hypot(ext(i), ext(j)) + 0.04 * diag) * ringScale, N = 64;
@@ -1585,6 +1653,15 @@
       label(rim(s0), `${k} start`, col);
       label(rim(s1), `${k} end · ${+o.length.toFixed(2)} mm`, col);
       ringScale *= 1.15;
+    }
+    for (const h of jamHandles().reverse()) { // the drag handles (the axis's under the start's), larger under the mouse or while dragged
+      const q = project(h.p); if (q[2] <= 0) continue;
+      const on = hover === jamKey(h) || (drag && drag.kind === 'jam' && jamKey(drag.h) === jamKey(h)), r = on ? 7.5 : 5.5;
+      octx.beginPath();
+      if (h.shape === 'circle') octx.arc(q[0], q[1], r, 0, 2 * Math.PI);
+      else if (h.shape === 'diamond') { octx.moveTo(q[0], q[1] - r - 1); octx.lineTo(q[0] + r + 1, q[1]); octx.lineTo(q[0], q[1] + r + 1); octx.lineTo(q[0] - r - 1, q[1]); octx.closePath(); }
+      else octx.rect(q[0] - r, q[1] - r, 2 * r, 2 * r);
+      octx.fillStyle = on ? '#ffcc00' : '#fff'; octx.fill(); octx.lineWidth = 2; octx.strokeStyle = JAM_COL[h.op]; octx.stroke();
     }
   }
   function drawOverlay(C) {
